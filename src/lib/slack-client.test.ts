@@ -898,6 +898,46 @@ describe('SlackClient.postMessage', () => {
     expect(body?.get('text')).toBe('Status table');
     expect(body?.get('blocks')).toBe(JSON.stringify(blocks));
   });
+
+  it('sends unfurl_links and unfurl_media only when given, keeping false values', async () => {
+    const client = new TestSlackClient();
+
+    await client.postMessage('C123', 'Plain');
+    await client.postMessage('D123', '• Summary <https://example.com/34081|#34081>', {
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+
+    expect(client.calls[0].params).toEqual({ channel: 'C123', text: 'Plain' });
+    expect(client.calls[1].params).toEqual({
+      channel: 'D123',
+      text: '• Summary <https://example.com/34081|#34081>',
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+  });
+
+  it('form-encodes false unfurl flags for browser-session requests', async () => {
+    let body: URLSearchParams | undefined;
+    globalThis.fetch = (async (_input, init) => {
+      body = init?.body as URLSearchParams;
+      return Response.json({ ok: true, ts: '1234567890.123456' });
+    }) as typeof fetch;
+
+    const client = new SlackClient({
+      workspace_id: 'T123',
+      workspace_name: 'Test Workspace',
+      auth_type: 'browser',
+      xoxd_token: 'xoxd-test',
+      xoxc_token: 'xoxc-test',
+      workspace_url: 'https://example.slack.com',
+    });
+
+    await client.postMessage('C123', 'Hi', { unfurl_links: false, unfurl_media: false });
+
+    expect(body?.get('unfurl_links')).toBe('false');
+    expect(body?.get('unfurl_media')).toBe('false');
+  });
 });
 
 describe('SlackClient.getUsersInfo', () => {
@@ -2095,6 +2135,16 @@ describe('SlackClient scheduled messages (#379)', () => {
         params: { channel: 'C123', text: 'Standup', post_at: 1791791400, thread_ts: '1712345678.000100', blocks },
       },
     ]);
+  });
+
+  it('passes false unfurl flags through to chat.scheduleMessage', async () => {
+    const { client, calls } = standardClient([{ ok: true, scheduled_message_id: 'Q1', post_at: 1791791400 }]);
+
+    await client.scheduleMessage('C123', 'Standup', 1791791400, { unfurl_links: false, unfurl_media: false });
+
+    expect(calls[0].params).toEqual({
+      channel: 'C123', text: 'Standup', post_at: 1791791400, unfurl_links: false, unfurl_media: false,
+    });
   });
 
   it('lists one page with no channel filter and maps Slack\'s fields to the reported ones', async () => {

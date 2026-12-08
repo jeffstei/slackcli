@@ -352,6 +352,20 @@ describe('--dry-run', () => {
     expect(methods).toEqual(['conversations.info']);
   });
 
+  it('previews the unfurl settings --no-unfurl would send', async () => {
+    expect((await runJson(['messages', 'send', '--recipient-id', 'C0123456789', '--message', 'hi', '--no-unfurl'])).payload)
+      .toMatchObject({ text: 'hi', unfurl_links: false, unfurl_media: false });
+    stdout = '';
+    expect((await runJson(['messages', 'send-draft', 'Dr0123456789', '--no-unfurl'])).payload)
+      .toMatchObject({ draft_id: 'Dr0123456789', unfurl_links: false, unfurl_media: false });
+    stdout = '';
+    expect((await runJson(['messages', 'schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', '--no-unfurl'], STANDARD)).payload)
+      .toMatchObject({ text: 'hi', unfurl_links: false, unfurl_media: false });
+    stdout = '';
+    expect((await runJson(['messages', 'send', '--recipient-id', 'C0123456789', '--message', 'hi'])).payload)
+      .not.toHaveProperty('unfurl_links');
+  });
+
   it('shows a draft to send with its thread and text', async () => {
     const preview = await runJson(['messages', 'send-draft', 'Dr0123456789']);
     expect(preview.target).toEqual({ kind: 'channel', id: 'C0123456789', name: '#deploys', thread_ts: '1712345678.000100' });

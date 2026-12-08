@@ -81,6 +81,31 @@ describe('messages send delivered-message output', () => {
     process.exitCode = savedExitCode;
   });
 
+  it('turns link and media unfurling off for --no-unfurl, including thread replies', async () => {
+    await send([
+      '--recipient-id', 'D0123456789', '--message', '• Summary <https://example.com/34081|#34081>',
+      '--thread-ts', '1712345678.000001', '--no-unfurl',
+    ]);
+
+    expect(process.exitCode).toBe(0);
+    expect(calls).toStrictEqual([{
+      method: 'postMessage',
+      args: ['D0123456789', '• Summary <https://example.com/34081|#34081>', {
+        thread_ts: '1712345678.000001', blocks: undefined, unfurl_links: false, unfurl_media: false,
+      }],
+    }]);
+  });
+
+  it('refuses --no-unfurl with --file as invalid_input before any Slack call', async () => {
+    await send(['--recipient-id', 'U0123456789', '--message', 'hi', '--file', 'a.png', '--no-unfurl', '--json']);
+
+    expect(process.exitCode).toBe(1);
+    expect(calls).toStrictEqual([]);
+    expect(stdout).toBe('');
+    const lines = stderr.trimEnd().split('\n');
+    expect(JSON.parse(lines[lines.length - 1]).error).toMatchObject({ code: 'invalid_input' });
+  });
+
   it('posts text to a channel and prints the timestamp', async () => {
     await send(['--recipient-id', 'C0123456789', '--message', 'hi', '--thread-ts', '1712345678.000001']);
 

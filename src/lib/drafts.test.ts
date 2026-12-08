@@ -344,6 +344,22 @@ describe('draft lifecycle', () => {
     ]);
   });
 
+  it('passes the unfurl options through to the post', async () => {
+    const posted: unknown[] = [];
+    const client = {
+      postMessage: async (_channel: string, _text: string, options: unknown) => {
+        posted.push(options);
+        return { ts: '1700000001.000002' };
+      },
+      deleteDraft: async () => {},
+      getPermalink: async () => ({}),
+    };
+    await sendDraft(client, 'Dr123', sendableDraft, { unfurl_links: false, unfurl_media: false });
+    expect(posted).toEqual([{
+      thread_ts: '1700000000.000001', blocks: sendableDraft.blocks, unfurl_links: false, unfurl_media: false,
+    }]);
+  });
+
   it('leaves the draft untouched when posting fails', async () => {
     let deleted = false;
     const client = {

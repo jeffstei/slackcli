@@ -36,6 +36,9 @@ import { resolvePostThread } from '../lib/thread-parent.ts';
 // Help text shared by several commands below.
 const THREAD_TS_NOTE =
   '--thread-ts takes 1712345678.123456 or p1712345678123456.';
+const NO_UNFURL_NOTE =
+  '--no-unfurl sends unfurl_links and unfurl_media false, so Slack shows no preview cards for links or media; ' +
+  'the links themselves stay clickable. Without it Slack decides, as before.';
 const REPLY_LINK_NOTE =
   'A link to a reply targets its parent thread. Without ?thread_ts= in the link, that costs one ' +
   'conversations.replies lookup (also on --dry-run); if the lookup fails, the link\'s own timestamp is used.';
@@ -79,6 +82,7 @@ const HELP = {
       'slackcli messages send --recipient-id C0123456789 --message-file - < ./report.txt',
       'slackcli messages send --recipient-id C0123456789 --message "Charts" --file a.png --file b.png --file c.pdf',
       'slackcli messages send --recipient-id C0123456789 --message "Deploy done" --dry-run',
+      'slackcli messages send --recipient-id U0123456789 --message "• Fix <https://example.com/pr/1|#1>" --no-unfurl',
     ],
     json:
       '{ channel_id, ts, permalink? } for a post; ' +
@@ -99,6 +103,8 @@ const HELP = {
         'several files in ONE message. It is all-or-nothing — if any file fails, the error names ' +
         'which one and at which step, and no message is posted.',
       '--blocks cannot be combined with --file; the message text is the notification fallback.',
+      NO_UNFURL_NOTE,
+      '--no-unfurl cannot be combined with --file: Slack file uploads take no unfurl settings.',
       'Sends immediately, with no confirmation prompt.',
       '--users opens (or resumes) a multi-person DM (group DM / MPIM) and posts to it: user IDs, ' +
         '@handles or emails, comma- or space-separated, 1-8 of them (more than one makes an MPIM, ' +
@@ -254,6 +260,7 @@ const HELP = {
       'Exception to the rule above: the draft is read (drafts.list) before the prompt, so a refusal ' +
         'still makes that one read call, but posts nothing.',
       'Scheduled drafts, drafts with files, empty drafts and drafts with several destinations are refused before posting.',
+      NO_UNFURL_NOTE,
     ],
   },
   deleteDraft: {
@@ -305,6 +312,7 @@ const HELP = {
       MESSAGE_TEXT_NOTE,
       STDIN_NOTE,
       'With --blocks the message text is the notification fallback.',
+      NO_UNFURL_NOTE,
       'Schedules immediately, with no confirmation prompt.',
       'A dry run to a user ID does not open the DM; it previews the user as the target.',
     ],
@@ -561,13 +569,25 @@ async function resolveSendTarget(
   return { client, recipientId, target, groupDmIds };
 }
 
+const NO_UNFURL_FLAG = '--no-unfurl';
+const NO_UNFURL_DESCRIPTION = 'Do not expand links or media into preview cards (unfurl_links and unfurl_media false)';
+
+type UnfurlParams = { unfurl_links?: false; unfurl_media?: false };
+
+// Commander's negated --no-unfurl leaves options.unfurl true by default. Only
+// the explicit flag sends anything, so Slack's own defaults stay untouched.
+function unfurlParams(options: { unfurl?: boolean }): UnfurlParams {
+  return options.unfurl === false ? { unfurl_links: false, unfurl_media: false } : {};
+}
+
 // The dry-run payload of `messages send`: the files to upload, or the text post.
 async function buildSendDryRunPayload(
   filePaths: string[] | undefined,
   message: string,
   blocks: Array<Record<string, unknown>> | undefined,
+  unfurl: UnfurlParams = {},
 ): Promise<Record<string, unknown>> {
-  if (!filePaths) return { text: message, blocks };
+  if (!filePaths) return { text: message, blocks, ...unfurl };
 
   const files = await Promise.all(filePaths.map((p: string) => checkUploadFile(p)));
   // Additive shape: keep the original single-file `file`/`file_size`
@@ -587,10 +607,11 @@ async function emitSendDryRun(
   filePaths: string[] | undefined,
   message: string,
   blocks: Array<Record<string, unknown>> | undefined,
+  unfurl: UnfurlParams,
   json: boolean,
   spinner: ReturnType<typeof ora>,
 ): Promise<void> {
-  const payload = await buildSendDryRunPayload(filePaths, message, blocks);
+  const payload = await buildSendDryRunPayload(filePaths, message, blocks, unfurl);
   spinner.stop();
   // A group DM previews as its own kind carrying the user set, with no
   // name lookup (a users.info on a comma list can only fail, and a
@@ -638,12 +659,14 @@ async function postText(
   message: string,
   blocks: Array<Record<string, unknown>> | undefined,
   target: ResolvedThreadTarget,
+  unfurl: UnfurlParams,
   json: boolean,
   spinner: ReturnType<typeof ora>,
 ): Promise<void> {
   const response = await client.postMessage(channelId, message, {
     thread_ts: target.threadTs,
     blocks,
+    ...unfurl,
   });
 
   spinner.succeed('Message sent successfully!');
@@ -712,6 +735,7 @@ export function createMessagesCommand(): Command {
       new Option('--blocks <json|@file>', 'Block Kit JSON array, inline or loaded from @file')
         .conflicts('file')
     )
+    .option(NO_UNFURL_FLAG, NO_UNFURL_DESCRIPTION)
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the delivered message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
@@ -719,6 +743,15 @@ export function createMessagesCommand(): Command {
       const spinner = ora('Sending message...').start();
 
       try {
+        // Checked first, so neither a dry run nor a refused send opens a DM.
+        // File uploads take no unfurl controls; silently ignoring the flag would mislead.
+        if (options.file && options.unfurl === false) {
+          throw new InvalidInputError(
+            '--no-unfurl cannot be combined with --file',
+            'Slack file uploads do not accept unfurl settings. Drop --no-unfurl, or post the text without --file.',
+          );
+        }
+        const unfurl = unfurlParams(options);
         const message = await resolveMessageText(options);
         const blocks = options.blocks ? await parseBlocksInput(options.blocks) : undefined;
 
@@ -728,7 +761,7 @@ export function createMessagesCommand(): Command {
         const filePaths: string[] | undefined = options.file;
 
         if (options.dryRun) {
-          await emitSendDryRun(send, filePaths, message, blocks, options.json, spinner);
+          await emitSendDryRun(send, filePaths, message, blocks, unfurl, options.json, spinner);
           return;
         }
 
@@ -741,7 +774,7 @@ export function createMessagesCommand(): Command {
           return;
         }
 
-        await postText(client, channelId, message, blocks, target, options.json, spinner);
+        await postText(client, channelId, message, blocks, target, unfurl, options.json, spinner);
       } catch (err: any) {
         failCommand(err, { json: options.json, spinner, context: 'Failed to send message' });
       }
@@ -1062,6 +1095,7 @@ export function createMessagesCommand(): Command {
   describeCommand(messages.command('send-draft'), HELP.sendDraft)
     .argument('<draft-id>', 'ID returned by messages draft or list-drafts')
     .option('--yes', 'Confirm sending without a prompt', false)
+    .option(NO_UNFURL_FLAG, NO_UNFURL_DESCRIPTION)
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the posted message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
@@ -1078,7 +1112,7 @@ export function createMessagesCommand(): Command {
               client,
               'send draft',
               { kind: 'channel', id: channelId, thread_ts: threadTs },
-              { draft_id: draftId, text, blocks },
+              { draft_id: draftId, text, blocks, ...unfurlParams(options) },
               { lookupName: true },
             ),
             options.json,
@@ -1091,7 +1125,7 @@ export function createMessagesCommand(): Command {
           return;
         }
         spinner.start('Sending draft...');
-        const result = await sendDraft(client, draftId, draft);
+        const result = await sendDraft(client, draftId, draft, unfurlParams(options));
         if (result.cleanup_error) {
           spinner.fail('Draft posted, but cleanup failed');
           if (options.json) writeJson(result);
@@ -1152,6 +1186,7 @@ export function createMessagesCommand(): Command {
     .option('--blocks <json|@file>', 'Block Kit JSON array, inline or loaded from @file')
     .option('--at <time>', 'When to post: Unix seconds, ISO 8601 with an offset, or a local "YYYY-MM-DD HH:MM"')
     .option('--in <duration>', 'How long from now to post: 45m, 2h, 3d, 1h30m')
+    .option(NO_UNFURL_FLAG, NO_UNFURL_DESCRIPTION)
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the scheduled message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
@@ -1172,7 +1207,7 @@ export function createMessagesCommand(): Command {
               client,
               'schedule message',
               recipientTarget(recipientId, target.threadTs),
-              { post_at: postAt, text: message, blocks },
+              { post_at: postAt, text: message, blocks, ...unfurlParams(options) },
               { lookupName: true },
             ),
             options.json,
@@ -1186,6 +1221,7 @@ export function createMessagesCommand(): Command {
         const response = await client.scheduleMessage(channelId, message, postAt, {
           thread_ts: target.threadTs,
           blocks,
+          ...unfurlParams(options),
         });
         const scheduled = {
           channel_id: channelId,

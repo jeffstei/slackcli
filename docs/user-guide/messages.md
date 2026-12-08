@@ -54,6 +54,9 @@ slackcli messages send --recipient-id=C1234567890 --message-file=./release-notes
 
 # Message text from standard input
 printf '%s' "$REPORT" | slackcli messages send --recipient-id=C1234567890 --message-file -
+
+# Keep inline links clickable, without preview cards
+slackcli messages send --recipient-id=U9876543210 --message="• Summary <https://github.com/acme/app/pull/34081|#34081>" --no-unfurl
 ```
 
 | Option | Purpose |
@@ -66,6 +69,7 @@ printf '%s' "$REPORT" | slackcli messages send --recipient-id=C1234567890 --mess
 | `--permalink <url>` | Replaces `--recipient-id` and `--thread-ts`; a reply link posts in its parent's thread ([details](links-and-timestamps.md#--permalink)) |
 | `--file <path>` | Attach a file; the message text becomes the comment. Repeatable — pass `--file` once per attachment to share several files in one message (all-or-nothing) |
 | `--blocks <json\|@file>` | Block Kit JSON array; cannot be combined with `--file` |
+| `--no-unfurl` | Turn off link and media previews ([details](#link-previews---no-unfurl)); cannot be combined with `--file` |
 | `--json` | Print the delivered message as JSON instead of the human line |
 
 A `--recipient-id` starting with `U` opens a DM first. File uploads need upload
@@ -78,6 +82,21 @@ message is posted.
 
 On success the message timestamp is printed — capture it if you want to edit or
 react to the message later, or use `--json` to get it as structured data.
+
+### Link previews (`--no-unfurl`)
+
+By default Slack decides whether to expand links and media in a message into
+preview cards. `--no-unfurl` sends `unfurl_links=false` and `unfurl_media=false`
+with the post, so none are shown — useful for bot updates with one link per
+bullet, where a stack of near-identical cards cannot be tied back to its line.
+The links stay clickable. It works for channels, DMs, group DMs and thread
+replies, with both auth types, and `--dry-run` shows the two fields in the
+payload.
+
+`messages send-draft` and `messages schedule` take the same flag. It is refused
+with `--file` (`invalid_input`), because Slack's file upload takes no unfurl
+settings, and `messages edit` does not offer it: `chat.update` has no
+equivalent, so an edit keeps whatever previews the message already has.
 
 ### Multi-person direct messages (`--users`)
 
@@ -383,7 +402,8 @@ slackcli messages delete-draft Dr1234567890 --workspace=rafael --yes --json
 channel and `thread_ts` (if present), then deletes the draft. `--json` returns
 `{channel_id, ts, permalink?}` like `messages send`. A failed permalink lookup
 omits that field. Scheduled drafts, drafts with files, empty drafts, and drafts
-with multiple destinations are refused before posting. `delete-draft` removes the
+with multiple destinations are refused before posting. Add `--no-unfurl` to post
+it without link or media previews ([details](#link-previews---no-unfurl)). `delete-draft` removes the
 specified draft without posting; with `--json` it returns
 `{draft_id, deleted: true}`.
 
@@ -492,7 +512,7 @@ Scheduled for Mon 12 Oct 2026, 09:50 CEST
 
 It takes the target and content options of [`messages send`](#messages-send)
 (`--recipient-id`, `--thread-ts`, `--permalink`, `--message`, `--message-file`,
-`--blocks`) except `--file`: Slack cannot attach a file to a scheduled message.
+`--blocks`, `--no-unfurl`) except `--file`: Slack cannot attach a file to a scheduled message.
 Like `send`, it does not ask for confirmation; use `--dry-run` to check the
 target and the resolved time first.
 

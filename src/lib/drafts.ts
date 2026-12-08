@@ -178,9 +178,10 @@ export async function sendDraft(
   client: Pick<SlackClient, 'postMessage' | 'deleteDraft' | 'getPermalink'>,
   draftId: string,
   draft: SlackDraft,
+  postOptions: { unfurl_links?: boolean; unfurl_media?: boolean } = {},
 ): Promise<SentDraftResult> {
   const { channelId, threadTs, text, blocks } = validateSendableDraft(draft);
-  const posted = await client.postMessage(channelId, text, { thread_ts: threadTs, blocks });
+  const posted = await client.postMessage(channelId, text, { thread_ts: threadTs, blocks, ...postOptions });
   if (typeof posted.ts !== 'string' || !posted.ts) {
     throw new Error('Slack posted the draft but returned no message timestamp; check the channel before retrying');
   }

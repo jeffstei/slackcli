@@ -137,6 +137,18 @@ describe('scheduled messages (#379)', () => {
   describe('messages schedule', () => {
     const base = ['schedule', '--recipient-id', 'C0123456789', '--message', 'Standup in 10 minutes'];
 
+    it('sends unfurl_links and unfurl_media false only with --no-unfurl', async () => {
+      const postAt = String(nowSeconds() + 3600);
+      await runJson([...base, '--at', postAt]);
+      stdout = '';
+      await runJson([...base, '--at', postAt, '--no-unfurl']);
+
+      const sent = calls.filter((call) => call.method === 'chat.scheduleMessage').map((call) => call.params);
+      expect(sent[0]).not.toHaveProperty('unfurl_links');
+      expect(sent[0]).not.toHaveProperty('unfurl_media');
+      expect(sent[1]).toMatchObject({ unfurl_links: false, unfurl_media: false });
+    });
+
     it('schedules at a Unix time and prints channel_id, scheduled_message_id and post_at', async () => {
       const postAt = nowSeconds() + 3600;
       const out = await runJson([...base, '--at', String(postAt)]);
@@ -261,7 +273,7 @@ describe('scheduled messages (#379)', () => {
       const schedule = createMessagesCommand().commands.find((cmd) => cmd.name() === 'schedule')!;
       expect(schedule.options.map((option) => option.long)).toEqual([
         '--recipient-id', '--message', '--message-file', '--thread-ts', '--permalink', '--blocks',
-        '--at', '--in', '--workspace', '--json', '--dry-run',
+        '--at', '--in', '--no-unfurl', '--workspace', '--json', '--dry-run',
       ]);
     });
 
