@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`--no-unfurl` on `messages send`, `send-draft` and `schedule`**: sends `unfurl_links=false` and `unfurl_media=false`, so Slack shows no preview cards for the links and media in the message while the links stay clickable. Works for channels, DMs, group DMs and thread replies, with both auth types, and `--dry-run` shows the two fields. Without the flag nothing changes. It is refused with `--file` (`invalid_input`), since Slack file uploads take no unfurl settings, and `messages edit` does not offer it because `chat.update` has no equivalent
+
 ## [0.19.1] - 2026-11-07
 
 ### Security

@@ -654,10 +654,14 @@ export class SlackClient {
   async postMessage(channel: string, text: string, options: {
     thread_ts?: string;
     blocks?: Array<Record<string, unknown>>;
+    unfurl_links?: boolean;
+    unfurl_media?: boolean;
   } = {}): Promise<any> {
     const params: Record<string, any> = { channel, text };
     if (options.thread_ts) params.thread_ts = options.thread_ts;
     if (options.blocks) params.blocks = options.blocks;
+    if (options.unfurl_links !== undefined) params.unfurl_links = options.unfurl_links;
+    if (options.unfurl_media !== undefined) params.unfurl_media = options.unfurl_media;
 
     return this.request('chat.postMessage', params);
   }
@@ -818,12 +822,16 @@ export class SlackClient {
   async scheduleMessage(channel: string, text: string, postAt: number, options: {
     thread_ts?: string;
     blocks?: Array<Record<string, unknown>>;
+    unfurl_links?: boolean;
+    unfurl_media?: boolean;
   } = {}): Promise<any> {
     this.requireStandardAuth(SCHEDULED_MESSAGES_AUTH_MESSAGE);
 
     const params: Record<string, any> = { channel, text, post_at: postAt };
     if (options.thread_ts) params.thread_ts = options.thread_ts;
     if (options.blocks) params.blocks = options.blocks;
+    if (options.unfurl_links !== undefined) params.unfurl_links = options.unfurl_links;
+    if (options.unfurl_media !== undefined) params.unfurl_media = options.unfurl_media;
 
     return this.request('chat.scheduleMessage', params);
   }
