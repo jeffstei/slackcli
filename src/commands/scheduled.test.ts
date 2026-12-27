@@ -4,7 +4,7 @@
 // Slack call goes through. stdin is not a terminal, as when an agent runs it.
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import * as authLib from '../lib/auth.ts';
-import { SlackClient } from '../lib/slack-client.ts';
+import { SlackClient, SlackTransportError } from '../lib/slack-client.ts';
 import type { WorkspaceConfig } from '../types/index.ts';
 import { createMessagesCommand } from './messages.ts';
 
@@ -261,7 +261,7 @@ describe('scheduled messages (#379)', () => {
       const schedule = createMessagesCommand().commands.find((cmd) => cmd.name() === 'schedule')!;
       expect(schedule.options.map((option) => option.long)).toEqual([
         '--recipient-id', '--message', '--message-file', '--thread-ts', '--permalink', '--blocks',
-        '--at', '--in', '--workspace', '--json', '--dry-run',
+        '--at', '--in', '--workspace', '--json', '--dry-run', '--experimental-browser-scheduling',
       ]);
     });
 
@@ -551,6 +551,232 @@ describe('scheduled messages (#379)', () => {
       expect(process.exitCode).toBe(1);
       expect(stderr).toContain('Scheduled messages require a standard Slack app token');
       expect(calls).toEqual([]);
+    });
+  });
+  // Experimental (jeffstei fork): --experimental-browser-scheduling schedules,
+  // lists and cancels through Slack's undocumented drafts.* methods on a
+  // browser session, and changes nothing on an app token.
+  describe('--experimental-browser-scheduling', () => {
+    const FLAG = '--experimental-browser-scheduling';
+    const DRAFT_WRITES = ['drafts.create', 'drafts.update', 'drafts.delete'];
+    const madeDraftWrite = () => methods().some((method) => DRAFT_WRITES.includes(method));
+    const network = (method: string) => new SlackTransportError(`Slack API error: ${method} network failure`, undefined, undefined, true);
+    const serverError = () => new SlackTransportError('Slack API error: HTTP 503', 503, undefined, false);
+
+    const draft = (id: string, extra: Record<string, unknown>) => ({
+      id,
+      destinations: [{ channel_id: 'C0123456789' }],
+      blocks: [{ type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text: `text ${id}` }] }] }],
+      date_created: 1791000000,
+      ...extra,
+    });
+
+    beforeEach(() => {
+      answers['drafts.create'] = { ok: true, draft: { id: 'Dr0NEW00001' } };
+      answers['drafts.update'] = { ok: true };
+      answers['drafts.delete'] = { ok: true };
+      const ahead = nowSeconds() + 3600;
+      answers['drafts.list'] = {
+        ok: true,
+        drafts: [
+          draft('Dr0LATER0002', { date_scheduled: ahead + 600, destinations: [{ channel_id: 'D0123456789' }] }),
+          draft('Dr0SOON00001', { date_scheduled: ahead }),
+          draft('Dr0PLAIN0001', {}),
+          draft('Dr0PAST00001', { date_scheduled: nowSeconds() - 60 }),
+          draft('Dr0GONE00001', { date_scheduled: ahead, is_deleted: true }),
+          draft('Dr0SENT00001', { date_scheduled: ahead, is_sent: true }),
+        ],
+      };
+    });
+
+    describe('on an app token', () => {
+      it('schedules, lists and cancels through chat.* exactly as without the flag', async () => {
+        const at = String(nowSeconds() + 3600);
+        await runJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--at', at, FLAG]);
+        stdout = '';
+        await runJson(['list-scheduled', FLAG]);
+        stdout = '';
+        await runJson(['delete-scheduled', 'Q0000000001', '--yes', FLAG]);
+
+        expect(methods()).toEqual([
+          'chat.scheduleMessage',
+          'chat.scheduledMessages.list',
+          'chat.scheduledMessages.list',
+          'chat.deleteScheduledMessage',
+        ]);
+      });
+    });
+
+    describe('messages schedule on a browser session', () => {
+      const postAt = () => nowSeconds() + 3600;
+
+      it('creates a draft, then sets its send time, and reports the draft ID', async () => {
+        const at = postAt();
+        const result = await runJson(
+          ['schedule', '--recipient-id', 'C0123456789', '--message', 'Standup *now*', '--at', String(at), FLAG],
+          BROWSER,
+        );
+
+        expect(result).toEqual({ channel_id: 'C0123456789', scheduled_message_id: 'Dr0NEW00001', post_at: at });
+        expect(methods()).toEqual(['drafts.create', 'drafts.update']);
+        const update = calls[1].params;
+        expect(update).toMatchObject({ draft_id: 'Dr0NEW00001', date_scheduled: at, is_from_composer: 'true' });
+        expect(JSON.parse(update.destinations)).toEqual([{ channel_id: 'C0123456789' }]);
+        expect(JSON.parse(update.blocks)[0].type).toBe('rich_text');
+        expect(JSON.parse(calls[0].params.destinations)).toEqual([{ channel_id: 'C0123456789' }]);
+        expect(calls[0].params).not.toHaveProperty('date_scheduled');
+      });
+
+      it('schedules a thread reply into the thread', async () => {
+        const result = await runJson(
+          ['schedule', '--recipient-id', 'C0123456789', '--thread-ts', '1791000000.000100', '--message', 'hi', '--in', '1h', FLAG],
+          BROWSER,
+        );
+
+        expect(result.thread_ts).toBe('1791000000.000100');
+        for (const call of calls) {
+          expect(JSON.parse(call.params.destinations)).toEqual([
+            { channel_id: 'C0123456789', thread_ts: '1791000000.000100', broadcast: false },
+          ]);
+        }
+      });
+
+      it('refuses --blocks before any Slack call', async () => {
+        const error = await failJson(
+          ['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', '--blocks', '[{"type":"divider"}]', FLAG],
+          BROWSER,
+        );
+        expect(error).toMatchObject({ code: 'invalid_input' });
+        expect(calls).toEqual([]);
+      });
+
+      it('makes no write on a dry run', async () => {
+        await run(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', '--dry-run', '--json', FLAG], BROWSER);
+        expect(process.exitCode ?? 0).toBe(0);
+        expect(madeDraftWrite()).toBe(false);
+      });
+
+      it('deletes the draft and reports Slack\'s code when the send time is refused', async () => {
+        answers['drafts.update'] = slackRefusal('time_in_past');
+        const error = await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'invalid_input', slack_error: 'time_in_past' });
+        expect(methods()).toEqual(['drafts.create', 'drafts.update', 'drafts.delete']);
+        expect(calls[2].params.draft_id).toBe('Dr0NEW00001');
+      });
+
+      it.each([
+        ['a network failure', () => network('drafts.update')],
+        ['a 5xx', serverError],
+      ])('after %s setting the time, deletes the draft and says nothing was scheduled, not retryable', async (_label, failure) => {
+        answers['drafts.update'] = failure();
+        const error = await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'unknown', retryable: false });
+        expect(error.message).toContain('Nothing was scheduled');
+        expect(methods()).toEqual(['drafts.create', 'drafts.update', 'drafts.delete']);
+      });
+
+      it('names the draft as possibly still scheduled when the cleanup fails too', async () => {
+        answers['drafts.update'] = network('drafts.update');
+        answers['drafts.delete'] = network('drafts.delete');
+        const error = await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'unknown', retryable: false });
+        expect(error.message).toContain('Scheduling was not confirmed for draft Dr0NEW00001');
+        expect(error.hint).toContain('may still be scheduled');
+        expect(error.hint).toContain('delete-scheduled Dr0NEW00001 --experimental-browser-scheduling');
+      });
+
+      it('reports an unanswered drafts.create as not confirmed, without setting a time', async () => {
+        answers['drafts.create'] = network('drafts.create');
+        const error = await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'unknown', retryable: false });
+        expect(error.message).toContain('Scheduling was not confirmed');
+        expect(methods()).toEqual(['drafts.create']);
+      });
+
+      it('passes a definitive drafts.create refusal through unchanged', async () => {
+        answers['drafts.create'] = slackRefusal('channel_not_found');
+        const error = await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'not_found', slack_error: 'channel_not_found' });
+        expect(methods()).toEqual(['drafts.create']);
+      });
+
+      it('reports a draft created without an ID as not confirmed, without setting a time', async () => {
+        answers['drafts.create'] = { ok: true, draft: {} };
+        const error = await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'unknown', retryable: false });
+        expect(methods()).toEqual(['drafts.create']);
+      });
+
+      it('never falls back to posting now', async () => {
+        for (const failing of ['drafts.create', 'drafts.update']) {
+          answers = { ...defaultAnswers(), 'drafts.create': { ok: true, draft: { id: 'Dr0NEW00001' } }, 'drafts.delete': { ok: true } };
+          answers['drafts.update'] = { ok: true };
+          answers[failing] = network(failing);
+          await failJson(['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', FLAG], BROWSER);
+          stderr = '';
+        }
+        expect(methods()).not.toContain('chat.postMessage');
+        expect(methods()).not.toContain('chat.scheduleMessage');
+      });
+    });
+
+    describe('messages list-scheduled on a browser session', () => {
+      it('lists only drafts with a send time ahead, soonest first', async () => {
+        const result = await runJson(['list-scheduled', FLAG], BROWSER);
+
+        expect(result.scheduled_messages.map((m: any) => m.scheduled_message_id)).toEqual(['Dr0SOON00001', 'Dr0LATER0002']);
+        expect(result.scheduled_messages[0]).toMatchObject({ channel_id: 'C0123456789', text: 'text Dr0SOON00001' });
+        expect(methods()).toEqual(['drafts.list']);
+      });
+
+      it('filters by --recipient-id and honours --limit', async () => {
+        const one = await runJson(['list-scheduled', '--recipient-id', 'D0123456789', FLAG], BROWSER);
+        expect(one.scheduled_messages.map((m: any) => m.scheduled_message_id)).toEqual(['Dr0LATER0002']);
+
+        stdout = '';
+        const limited = await runJson(['list-scheduled', '--limit', '1', FLAG], BROWSER);
+        expect(limited.scheduled_count).toBe(1);
+      });
+    });
+
+    describe('messages delete-scheduled on a browser session', () => {
+      it('finds a scheduled draft and deletes it', async () => {
+        const result = await runJson(['delete-scheduled', 'Dr0SOON00001', '--yes', FLAG], BROWSER);
+
+        expect(result).toEqual({ scheduled_message_id: 'Dr0SOON00001', channel_id: 'C0123456789', deleted: true });
+        expect(methods()).toEqual(['drafts.list', 'drafts.delete']);
+        expect(calls[1].params.draft_id).toBe('Dr0SOON00001');
+      });
+
+      it.each([['Dr0PLAIN0001'], ['Dr0PAST00001'], ['Dr0GONE00001']])(
+        'reports not_found for %s, which is not a pending scheduled draft, and deletes nothing',
+        async (id) => {
+          const error = await failJson(['delete-scheduled', id, '--yes', FLAG], BROWSER);
+          expect(error).toMatchObject({ code: 'not_found' });
+          expect(error.hint).toContain('--experimental-browser-scheduling');
+          expect(madeDraftWrite()).toBe(false);
+        },
+      );
+
+      it('deletes nothing on a dry run or without --yes', async () => {
+        await run(['delete-scheduled', 'Dr0SOON00001', '--dry-run', '--json', FLAG], BROWSER);
+        await run(['delete-scheduled', 'Dr0SOON00001', '--json', FLAG], BROWSER);
+        expect(madeDraftWrite()).toBe(false);
+      });
+
+      it('reports an unanswered drafts.delete as not confirmed, not retryable', async () => {
+        answers['drafts.delete'] = network('drafts.delete');
+        const error = await failJson(['delete-scheduled', 'Dr0SOON00001', '--yes', FLAG], BROWSER);
+
+        expect(error).toMatchObject({ code: 'unknown', retryable: false });
+        expect(error.message).toContain('Cancellation was not confirmed');
+      });
     });
   });
 });

@@ -3,6 +3,8 @@ import {
   extractDraftText,
   fetchDrafts,
   findActiveDraft,
+  isAmbiguousFailure,
+  listScheduledDrafts,
   loadActiveDraft,
   parseDraftLimit,
   projectDraft,
@@ -10,6 +12,7 @@ import {
   validateSendableDraft,
 } from './drafts.ts';
 import type { SlackDraft, SlackDraftListResponse } from '../types/index.ts';
+import { SlackTransportError } from './slack-client.ts';
 
 describe('parseDraftLimit', () => {
   it('accepts positive integers', () => {
@@ -364,5 +367,49 @@ describe('draft lifecycle', () => {
     expect(await sendDraft(client, 'Dr123', sendableDraft)).toEqual({
       channel_id: 'C123', ts: '1700000001.000002', cleanup_error: 'draft_has_conflict',
     });
+  });
+});
+
+describe('isAmbiguousFailure (experimental browser scheduling)', () => {
+  it('is true only when Slack may have applied the write: no response, or a 5xx', () => {
+    expect(isAmbiguousFailure(new SlackTransportError('x', undefined, undefined, true))).toBe(true);
+    expect(isAmbiguousFailure(new SlackTransportError('x', 500, undefined, false))).toBe(true);
+    expect(isAmbiguousFailure(new SlackTransportError('x', 429, 1000, false))).toBe(false);
+    expect(isAmbiguousFailure(new SlackTransportError('x', 400, undefined, false))).toBe(false);
+    expect(isAmbiguousFailure(Object.assign(new Error('Slack API error: x'), { slackData: { ok: false } }))).toBe(false);
+    expect(isAmbiguousFailure('boom')).toBe(false);
+  });
+});
+
+describe('listScheduledDrafts (experimental browser scheduling)', () => {
+  const draft = (id: string, extra: Partial<SlackDraft>): SlackDraft => ({
+    id,
+    destinations: [{ channel_id: 'C1' }],
+    blocks: [],
+    date_created: 1,
+    ...extra,
+  } as SlackDraft);
+
+  it('keeps drafts scheduled after now, skips ones exactly at now or without a channel, and asks for 1000', async () => {
+    const asked: Array<{ limit?: number }> = [];
+    const client = {
+      listDrafts: async (options: { limit?: number }) => {
+        asked.push(options);
+        return {
+          ok: true,
+          has_more: true,
+          drafts: [
+            draft('a', { date_scheduled: 101 }),
+            draft('b', { date_scheduled: 100 }),
+            draft('c', { date_scheduled: 0 }),
+            draft('d', { date_scheduled: 200, destinations: [] }),
+          ],
+        } as SlackDraftListResponse;
+      },
+    };
+
+    const found = await listScheduledDrafts(client, { now: 100 });
+    expect(found.map((m) => m.scheduled_message_id)).toEqual(['a']);
+    expect(asked).toEqual([{ limit: 1000 }]);
   });
 });

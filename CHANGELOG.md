@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Experimental: scheduled messages on browser sessions (jeffstei fork)**: `messages schedule`, `list-scheduled` and `delete-scheduled` take `--experimental-browser-scheduling`. On a browser profile (`xoxc`/`xoxd`) the message is scheduled, listed and cancelled as a draft with a send time through Slack's undocumented web-client `drafts.*` methods, as the Slack app does. It is unofficial and may break without notice; without the flag a browser profile is still refused, and app tokens ignore it and keep using `chat.scheduleMessage`
+  - If Slack does not answer a scheduling write, the command fails with code `unknown` and `retryable: false`, saying the schedule was not confirmed. It never retries the write or posts immediately. A draft whose send time could not be set is deleted, and if that cleanup fails too, the error names the draft ID so it can be checked and cancelled
+  - `--blocks` is refused with the flag on a browser profile
+
 ## [0.19.1] - 2026-11-07
 
 ### Security

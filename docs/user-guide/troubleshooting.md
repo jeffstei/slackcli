@@ -197,7 +197,16 @@ Slack apps cannot create or list drafts. Use a browser-authenticated profile.
 `messages schedule`, `list-scheduled` and `delete-scheduled` use Slack's public
 scheduling API, which Slack refuses to browser session tokens. Use a profile
 logged in with `auth login --token=xoxb-…` (or `xoxp-…`) and pick it with
-`--workspace`. See [Messages](messages.md#messages-schedule).
+`--workspace`. See [Messages](messages.md#messages-schedule). On a browser
+profile you can instead opt in to the experimental, unofficial
+[`--experimental-browser-scheduling`](messages.md#experimental-browser-sessions---experimental-browser-scheduling).
+
+## Scheduling says it was `not confirmed`
+
+With `--experimental-browser-scheduling`, Slack did not answer a write, so the
+CLI cannot tell whether it took effect. It does not retry. Run
+`slackcli messages list-scheduled --experimental-browser-scheduling` (and
+`messages list-drafts`) to see the actual state before trying again.
 
 ## Canvas commands fail with `requires a standard Slack app token`
 

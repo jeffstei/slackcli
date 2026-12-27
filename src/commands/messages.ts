@@ -2,7 +2,16 @@ import { Command, Option } from 'commander';
 import ora from 'ora';
 import { readFile } from 'node:fs/promises';
 import { getAuthenticatedClient } from '../lib/auth.ts';
-import { fetchDrafts, loadActiveDraft, parseDraftLimit, sendDraft, validateSendableDraft } from '../lib/drafts.ts';
+import {
+  cancelScheduledDraft,
+  fetchDrafts,
+  listScheduledDrafts,
+  loadActiveDraft,
+  parseDraftLimit,
+  scheduleDraft,
+  sendDraft,
+  validateSendableDraft,
+} from '../lib/drafts.ts';
 import {
   error, formatDraftList, formatScheduledConfirmation, formatScheduledList, success, warning, writeJson, writeText,
 } from '../lib/formatter.ts';
@@ -57,6 +66,16 @@ const MESSAGE_ID_FORMATS_NOTE =
   '--channel-id takes a channel ID, a Slack URL or a channel name; --timestamp takes 1712345678.123456 or p1712345678123456.';
 
 // --help content, kept apart from the command chains below (#324).
+// Experimental (jeffstei fork): scheduled messages on browser sessions, through
+// Slack's undocumented drafts.* methods. Off unless a command is given the flag.
+const EXPERIMENTAL_SCHEDULING_FLAG = '--experimental-browser-scheduling';
+const EXPERIMENTAL_SCHEDULING_DESCRIPTION =
+  'Experimental, unofficial: on a browser session, use Slack\'s undocumented drafts API (ignored with an app token)';
+const EXPERIMENTAL_SCHEDULING_NOTE =
+  'EXPERIMENTAL: --experimental-browser-scheduling lets a browser session (xoxc/xoxd) use this command through ' +
+  'Slack\'s undocumented web-client drafts.* methods. It is unofficial, may break without notice, and is ' +
+  'ignored with an app token. Without it, a browser session is refused as before.';
+
 const HELP = {
   group: {
     summary: 'Send, edit, delete, react, unreact and draft',
@@ -307,6 +326,11 @@ const HELP = {
       'With --blocks the message text is the notification fallback.',
       'Schedules immediately, with no confirmation prompt.',
       'A dry run to a user ID does not open the DM; it previews the user as the target.',
+      EXPERIMENTAL_SCHEDULING_NOTE,
+      'With --experimental-browser-scheduling the message is saved as a draft with a send time, and ' +
+        'scheduled_message_id is that draft\'s ID. --blocks is not supported there. If Slack does not ' +
+        'answer, the command reports that scheduling was not confirmed (code unknown) and never retries ' +
+        'or posts now; check "messages list-scheduled --experimental-browser-scheduling" before trying again.',
     ],
     dryRun: true,
   },
@@ -332,6 +356,9 @@ const HELP = {
         'if it does not exist yet.',
       LIMIT_NOTE,
       'With more pending than --limit, the soonest ones are kept.',
+      EXPERIMENTAL_SCHEDULING_NOTE,
+      'With --experimental-browser-scheduling the list is the account\'s drafts whose send time is still ' +
+        'ahead, including ones scheduled in the Slack app, and scheduled_message_id is the draft ID.',
     ],
   },
   deleteScheduled: {
@@ -354,6 +381,9 @@ const HELP = {
       'An ID that is not in the pending list (already posted, already cancelled, or scheduled with another ' +
         'token) exits 1 with the error code not_found.',
       'Slack refuses to cancel a message in the last 60 seconds before it posts.',
+      EXPERIMENTAL_SCHEDULING_NOTE,
+      'With --experimental-browser-scheduling the ID is a scheduled draft\'s ID (from drafts.list), and ' +
+        'cancelling deletes the draft. Unscheduled drafts are not found here; use "messages delete-draft".',
     ],
   },
 } satisfies Record<string, CommandHelp>;
@@ -660,20 +690,48 @@ async function postText(
 
 // The scheduled-message commands refuse browser session tokens before any
 // Slack call: name resolution would otherwise run first and then fail anyway.
-function requireSchedulingAuth(client: SlackClient): void {
-  client.requireStandardAuth(SCHEDULED_MESSAGES_AUTH_MESSAGE);
+// With --experimental-browser-scheduling a browser session is let through, to
+// use the drafts.* path instead.
+function schedulingAuthCheck(experimental: boolean | undefined): (client: SlackClient) => void {
+  return (client) => {
+    if (usesBrowserDrafts(client, experimental)) return;
+    client.requireStandardAuth(SCHEDULED_MESSAGES_AUTH_MESSAGE);
+  };
+}
+
+// Whether a scheduled-message command takes the experimental drafts.* path:
+// only when opted in, and only on a browser session. App tokens never do.
+function usesBrowserDrafts(client: SlackClient, experimental: boolean | undefined): boolean {
+  return experimental === true && client.authType !== 'standard';
+}
+
+async function listPendingScheduled(
+  client: SlackClient,
+  experimental: boolean | undefined,
+  options: { channel?: string; limit?: number } = {},
+): Promise<ScheduledMessageSummary[]> {
+  return usesBrowserDrafts(client, experimental)
+    ? listScheduledDrafts(client, options)
+    : client.listScheduledMessages(options);
 }
 
 // The pending scheduled message with this ID. Slack's cancel call needs the
 // channel as well as the ID, and the pending list is the only place to get it.
-async function loadScheduledMessage(client: SlackClient, id: string): Promise<ScheduledMessageSummary> {
-  const pending = await client.listScheduledMessages();
+async function loadScheduledMessage(
+  client: SlackClient,
+  id: string,
+  experimental: boolean | undefined,
+): Promise<ScheduledMessageSummary> {
+  const pending = await listPendingScheduled(client, experimental);
   const found = pending.find((message) => message.scheduled_message_id === id);
   if (!found) {
+    const listCommand = usesBrowserDrafts(client, experimental)
+      ? `slackcli messages list-scheduled ${EXPERIMENTAL_SCHEDULING_FLAG}`
+      : 'slackcli messages list-scheduled';
     throw new NotFoundError(
       `Scheduled message ${id} is not pending`,
       'It may already be posted or cancelled, or scheduled with another token. ' +
-        'Run "slackcli messages list-scheduled" to see what is pending.',
+        `Run "${listCommand}" to see what is pending.`,
     );
   }
   return found;
@@ -1155,6 +1213,7 @@ export function createMessagesCommand(): Command {
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the scheduled message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
+    .option(EXPERIMENTAL_SCHEDULING_FLAG, EXPERIMENTAL_SCHEDULING_DESCRIPTION, false)
     .action(async (options) => {
       const spinner = ora('Scheduling message...').start();
 
@@ -1163,7 +1222,13 @@ export function createMessagesCommand(): Command {
         const blocks = options.blocks ? await parseBlocksInput(options.blocks) : undefined;
         // After the text is read, so a slow pipe on stdin does not eat into --in.
         const postAt = parseScheduleTime({ at: options.at, in: options.in });
-        const { client, recipientId, target } = await resolveRecipient(options, spinner, requireSchedulingAuth);
+        const experimental = options.experimentalBrowserScheduling;
+        const { client, recipientId, target } = await resolveRecipient(options, spinner, (resolved) => {
+          schedulingAuthCheck(experimental)(resolved);
+          if (blocks && usesBrowserDrafts(resolved, experimental)) {
+            throw new InvalidInputError(`--blocks is not supported with ${EXPERIMENTAL_SCHEDULING_FLAG}`);
+          }
+        });
 
         if (options.dryRun) {
           spinner.stop();
@@ -1183,10 +1248,12 @@ export function createMessagesCommand(): Command {
         const channelId = await openRecipient(client, recipientId, spinner);
 
         spinner.text = 'Scheduling message...';
-        const response = await client.scheduleMessage(channelId, message, postAt, {
-          thread_ts: target.threadTs,
-          blocks,
-        });
+        const response = usesBrowserDrafts(client, experimental)
+          ? await scheduleDraft(client, { channel: channelId, text: message, postAt, thread_ts: target.threadTs })
+          : await client.scheduleMessage(channelId, message, postAt, {
+            thread_ts: target.threadTs,
+            blocks,
+          });
         const scheduled = {
           channel_id: channelId,
           scheduled_message_id: response.scheduled_message_id as string,
@@ -1212,6 +1279,7 @@ export function createMessagesCommand(): Command {
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output scheduled messages as JSON', false)
     .option(FIELDS_FLAG, FIELDS_DESCRIPTION)
+    .option(EXPERIMENTAL_SCHEDULING_FLAG, EXPERIMENTAL_SCHEDULING_DESCRIPTION, false)
     .action(async (options) => {
       const spinner = ora('Fetching scheduled messages...').start();
 
@@ -1223,19 +1291,19 @@ export function createMessagesCommand(): Command {
         let channel: string | undefined;
         if (options.recipientId === undefined) {
           client = await getAuthenticatedClient(options.workspace);
-          requireSchedulingAuth(client);
+          schedulingAuthCheck(options.experimentalBrowserScheduling)(client);
         } else {
           const recipient = await resolveRecipient(
             { recipientId: options.recipientId, workspace: options.workspace },
             spinner,
-            requireSchedulingAuth,
+            schedulingAuthCheck(options.experimentalBrowserScheduling),
           );
           client = recipient.client;
           channel = await openRecipient(client, recipient.recipientId, spinner);
         }
 
         spinner.text = 'Fetching scheduled messages...';
-        const scheduled = await client.listScheduledMessages({ channel, limit });
+        const scheduled = await listPendingScheduled(client, options.experimentalBrowserScheduling, { channel, limit });
         spinner.succeed(
           scheduled.length === 0 ? 'No scheduled messages found' : `Found ${scheduled.length} scheduled messages`,
         );
@@ -1263,14 +1331,16 @@ export function createMessagesCommand(): Command {
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the cancelled message ID as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
+    .option(EXPERIMENTAL_SCHEDULING_FLAG, EXPERIMENTAL_SCHEDULING_DESCRIPTION, false)
     .action(async (rawId, options) => {
       const spinner = ora('Loading scheduled message...').start();
       try {
         const id = rawId.trim();
         if (!id) throw new InvalidInputError('Scheduled message ID cannot be empty');
         const client = await getAuthenticatedClient(options.workspace);
-        requireSchedulingAuth(client);
-        const pending = await loadScheduledMessage(client, id);
+        const experimental = options.experimentalBrowserScheduling;
+        schedulingAuthCheck(experimental)(client);
+        const pending = await loadScheduledMessage(client, id, experimental);
         spinner.stop();
         if (options.dryRun) {
           emitDryRun(
@@ -1290,7 +1360,8 @@ export function createMessagesCommand(): Command {
           return;
         }
         spinner.start('Cancelling scheduled message...');
-        await client.deleteScheduledMessage(pending.channel_id, id);
+        if (usesBrowserDrafts(client, experimental)) await cancelScheduledDraft(client, id);
+        else await client.deleteScheduledMessage(pending.channel_id, id);
         spinner.succeed('Scheduled message cancelled');
         const result = { scheduled_message_id: id, channel_id: pending.channel_id, deleted: true };
         if (options.json) writeJson(result);

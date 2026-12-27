@@ -32,6 +32,8 @@ for later (`messages schedule`, `messages list-scheduled`,
 `canvas create`, `canvas edit`).
 Slack answers its scheduling and canvases APIs with `not_allowed_token_type` on a
 browser session, so those commands refuse a browser profile before calling Slack.
+In this fork, scheduling has an experimental, unofficial opt-in for browser
+profiles: [`--experimental-browser-scheduling`](messages.md#experimental-browser-sessions---experimental-browser-scheduling).
 
 ## 1. Standard Slack app tokens
 

@@ -500,7 +500,48 @@ target and the resolved time first.
 refuses its scheduling API to browser session tokens, so with a browser profile
 `schedule`, `list-scheduled` and `delete-scheduled` fail with
 `unsupported_auth_type` before making any Slack call. Pick an app-token profile
-with `--workspace`.
+with `--workspace`, or use the experimental flag below.
+
+### Experimental: browser sessions (`--experimental-browser-scheduling`)
+
+> **Experimental and unofficial (jeffstei fork).** This uses Slack's
+> undocumented web-client `drafts.*` methods, which Slack can change or remove
+> without notice. It may stop working at any time, and it can change without a
+> deprecation period (see [RELEASING.md](../../RELEASING.md)).
+
+`schedule`, `list-scheduled` and `delete-scheduled` take
+`--experimental-browser-scheduling`. On a browser profile it does what the
+Slack app does: the message is saved as a draft (`drafts.create`), then given a
+send time (`drafts.update`), and Slack posts it at that time. Without the flag a
+browser profile is refused as above. With an app token the flag is ignored and
+`chat.scheduleMessage` is used as usual.
+
+```bash
+slackcli messages schedule --recipient-id C0123456789 --message "Standup in 10 minutes" --in 2h --experimental-browser-scheduling
+slackcli messages list-scheduled --experimental-browser-scheduling --json
+slackcli messages delete-scheduled Dr0123456789 --yes --experimental-browser-scheduling
+```
+
+- `scheduled_message_id` is the **draft ID**. `list-scheduled` shows the
+  account's drafts whose send time is still ahead, including ones scheduled in
+  the Slack app, and `delete-scheduled` cancels one by deleting the draft.
+  Unscheduled drafts are not listed or deleted here; use
+  [`list-drafts`](#messages-list-drafts) and `delete-draft` for those.
+- `--blocks` is not supported; the message text is converted as for
+  [`messages draft`](#messages-draft).
+- A write Slack does not answer (a network failure or a 5xx) is **not
+  retried**, and nothing falls back to posting now. The command fails with code
+  `unknown` and `retryable: false`:
+  - if `drafts.create` goes unanswered, nothing is scheduled, but an
+    unscheduled draft may exist. It is never posted; check `list-drafts`;
+  - if setting the send time fails in any way, the draft is deleted, so nothing
+    is left scheduled. If that delete also fails, the error names the draft ID
+    and it **may still be scheduled**: check `list-scheduled
+    --experimental-browser-scheduling` and cancel it with `delete-scheduled`;
+  - if `drafts.delete` goes unanswered during `delete-scheduled`, the message
+    may still be scheduled; list again before retrying.
+- `list-scheduled` reads up to 1000 active drafts. Scheduled drafts past that
+  are not listed.
 
 ### When to post (`--at`, `--in`)
 

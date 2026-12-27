@@ -1,6 +1,7 @@
-import type { DraftSummary, SlackDraft, SlackDraftListResponse } from '../types/index.ts';
-import type { SlackClient } from './slack-client.ts';
-import { InvalidInputError, NotFoundError } from './cli-errors.ts';
+import { getLogger } from '@logtape/logtape';
+import type { DraftSummary, ScheduledMessageSummary, SlackDraft, SlackDraftListResponse } from '../types/index.ts';
+import { SlackTransportError, type SlackClient } from './slack-client.ts';
+import { CliError, InvalidInputError, NotFoundError } from './cli-errors.ts';
 
 const POSITIVE_INTEGER = /^[1-9]\d*$/;
 
@@ -198,4 +199,159 @@ export async function sendDraft(
     // A failed link lookup cannot undo a delivered message.
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Experimental: scheduled messages on browser sessions (jeffstei fork).
+//
+// Slack refuses chat.scheduleMessage to browser session tokens, so the Slack
+// web client schedules a message as a draft with a send time instead. These
+// helpers use the same undocumented drafts.* methods. They run only when a
+// command is given --experimental-browser-scheduling, and can break whenever
+// Slack changes those methods.
+// ---------------------------------------------------------------------------
+
+const ACTIVE_DRAFT_LIMIT = 1000;
+
+const scheduleLogger = getLogger(['slackcli', 'drafts']);
+
+/**
+ * A scheduling write whose outcome is unknown: Slack may or may not have
+ * applied it. Reported as `unknown` (never `retryable`), so a script does not
+ * blindly repeat the write and schedule the message twice.
+ */
+export class SchedulingNotConfirmedError extends CliError {
+  constructor(message: string, hint: string) {
+    super('unknown', message, hint);
+    this.name = 'SchedulingNotConfirmedError';
+  }
+}
+
+// A failure that says nothing about whether the write was applied: no response,
+// or a 5xx. A 429 or a Slack ok:false error means it was not applied.
+export function isAmbiguousFailure(error: unknown): boolean {
+  if (!(error instanceof SlackTransportError)) return false;
+  return error.networkError || (error.httpStatus !== undefined && error.httpStatus >= 500);
+}
+
+function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const LIST_HINT =
+  'Run "slackcli messages list-scheduled --experimental-browser-scheduling" to check before trying again.';
+
+// As in the Slack web client, drafts.create makes a plain draft and
+// drafts.update sets its send time; drafts.create refuses a time with
+// scheduled_draft_cannot_be_attached. Neither call is ever repeated after an
+// ambiguous failure (retry.ts), and nothing falls back to posting now.
+//
+// - create fails definitively: nothing exists; the error is rethrown.
+// - create is ambiguous: an unscheduled draft may exist. It never posts, so
+//   the error says the schedule was not confirmed and points at the drafts.
+// - update fails (either way): the draft is deleted, which also cancels it if
+//   an ambiguous update did set the time. If that delete fails too, the draft
+//   may still be scheduled, and the error names its ID so it can be cancelled.
+export async function scheduleDraft(
+  client: Pick<SlackClient, 'createDraft' | 'updateDraft' | 'deleteDraft'>,
+  input: { channel: string; text: string; postAt: number; thread_ts?: string },
+): Promise<{ scheduled_message_id: string; post_at: number }> {
+  let created: any;
+  try {
+    created = await client.createDraft(input.channel, input.text, { thread_ts: input.thread_ts });
+  } catch (error) {
+    if (!isAmbiguousFailure(error)) throw error;
+    throw new SchedulingNotConfirmedError(
+      `Scheduling was not confirmed: Slack did not answer drafts.create (${reasonOf(error)})`,
+      'Nothing was scheduled, but an unscheduled draft may exist; it will not be posted. ' +
+        'Check "slackcli messages list-drafts" before trying again.',
+    );
+  }
+
+  const draftId: unknown = created?.draft?.id;
+  if (typeof draftId !== 'string' || !draftId) {
+    throw new SchedulingNotConfirmedError(
+      'Scheduling was not confirmed: Slack created a draft but returned no draft ID',
+      'Nothing was scheduled, but an unscheduled draft may exist; it will not be posted. ' +
+        'Check "slackcli messages list-drafts" before trying again.',
+    );
+  }
+
+  try {
+    await client.updateDraft(draftId, input.channel, {
+      thread_ts: input.thread_ts,
+      text: input.text,
+      date_scheduled: input.postAt,
+    });
+  } catch (error) {
+    try {
+      await client.deleteDraft(draftId);
+    } catch (cleanupError) {
+      scheduleLogger.warn('Could not delete draft {draft_id} after its schedule failed', { draft_id: draftId });
+      throw new SchedulingNotConfirmedError(
+        `Scheduling was not confirmed for draft ${draftId}: setting its send time failed (${reasonOf(error)}) ` +
+          `and the draft could not be deleted (${reasonOf(cleanupError)})`,
+        `The draft may still be scheduled. ${LIST_HINT} Cancel it with ` +
+          `"slackcli messages delete-scheduled ${draftId} --experimental-browser-scheduling".`,
+      );
+    }
+    if (isAmbiguousFailure(error)) {
+      throw new SchedulingNotConfirmedError(
+        `Nothing was scheduled: Slack did not answer drafts.update (${reasonOf(error)}), so draft ${draftId} was deleted`,
+        'It is safe to try again.',
+      );
+    }
+    throw error;
+  }
+  return { scheduled_message_id: draftId, post_at: input.postAt };
+}
+
+// The scheduled drafts still ahead, soonest first. drafts.list also returns
+// unscheduled drafts and drafts whose time has passed; only drafts with a
+// future date_scheduled are kept.
+export async function listScheduledDrafts(
+  client: Pick<SlackClient, 'listDrafts'>,
+  options: { channel?: string; limit?: number; now?: number } = {},
+): Promise<ScheduledMessageSummary[]> {
+  const response = await client.listDrafts({ limit: ACTIVE_DRAFT_LIMIT });
+  if (response.has_more) {
+    scheduleLogger.warn('drafts.list returned more than {limit} active drafts; scheduled drafts past them are not listed', {
+      limit: ACTIVE_DRAFT_LIMIT,
+    });
+  }
+
+  const now = options.now ?? Date.now() / 1000;
+  const found = (response.drafts ?? [])
+    .filter((draft) => !draft.is_deleted && !draft.is_sent && hasChannelDestination(draft))
+    .filter((draft) => (draft.date_scheduled ?? 0) > now)
+    .map((draft) => {
+      const summary = projectDraft(draft);
+      return {
+        scheduled_message_id: summary.draft_id,
+        channel_id: summary.channel_id,
+        post_at: draft.date_scheduled ?? 0,
+        date_created: summary.date_created,
+        text: summary.text,
+      };
+    })
+    .filter((message) => !options.channel || message.channel_id === options.channel)
+    .sort((a, b) => a.post_at - b.post_at || a.scheduled_message_id.localeCompare(b.scheduled_message_id));
+  return options.limit === undefined ? found : found.slice(0, options.limit);
+}
+
+// Cancel a scheduled draft by deleting it. An ambiguous failure is reported as
+// unconfirmed rather than as a plain network error.
+export async function cancelScheduledDraft(
+  client: Pick<SlackClient, 'deleteDraft'>,
+  draftId: string,
+): Promise<void> {
+  try {
+    await client.deleteDraft(draftId);
+  } catch (error) {
+    if (!isAmbiguousFailure(error)) throw error;
+    throw new SchedulingNotConfirmedError(
+      `Cancellation was not confirmed: Slack did not answer drafts.delete (${reasonOf(error)})`,
+      `The message may still be scheduled. ${LIST_HINT}`,
+    );
+  }
 }

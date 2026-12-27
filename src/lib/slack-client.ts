@@ -303,6 +303,7 @@ export async function checkUploadFile(filePath: string): Promise<{ filename: str
 export const DRAFT_CREATE_AUTH_MESSAGE = 'Draft creation requires browser authentication';
 export const DRAFT_LIST_AUTH_MESSAGE = 'Draft listing requires browser authentication';
 export const DRAFT_DELETE_AUTH_MESSAGE = 'Draft deletion requires browser authentication';
+export const DRAFT_UPDATE_AUTH_MESSAGE = 'Draft update requires browser authentication';
 export const UNREAD_MESSAGES_AUTH_MESSAGE = 'Reading unread messages (--messages) requires browser authentication';
 
 // Custom-emoji writes use Slack's web-client emoji.add/emoji.remove endpoints,
@@ -790,6 +791,35 @@ export class SlackClient {
     };
 
     return this.request('drafts.create', params);
+  }
+
+  // Experimental (--experimental-browser-scheduling): set the send time of an
+  // existing draft, as the Slack web client does when it schedules a message.
+  // Like the other drafts.* calls this is undocumented, and it is a write:
+  // retry.ts never repeats it after an ambiguous failure.
+  async updateDraft(draftId: string, channelId: string, options: {
+    thread_ts?: string;
+    text: string;
+    date_scheduled: number;
+  }): Promise<any> {
+    this.requireBrowserAuth(DRAFT_UPDATE_AUTH_MESSAGE);
+
+    const destination: Record<string, unknown> = { channel_id: channelId };
+    if (options.thread_ts) {
+      destination.thread_ts = options.thread_ts;
+      destination.broadcast = false;
+    }
+    // The current time, as in deleteDraft: the draft's own last_updated_ts is
+    // refused with draft_has_conflict.
+    return this.request('drafts.update', {
+      draft_id: draftId,
+      client_last_updated_ts: (Date.now() / 1000).toFixed(7),
+      blocks: JSON.stringify(parseMrkdwn(options.text)),
+      destinations: JSON.stringify([destination]),
+      file_ids: '[]',
+      date_scheduled: options.date_scheduled,
+      is_from_composer: 'true',
+    });
   }
 
   // List active drafts (browser auth only; Slack has no public API for drafts).
