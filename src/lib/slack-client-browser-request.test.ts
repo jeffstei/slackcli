@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { SlackClient, SlackTransportError } from './slack-client.ts';
+import { SlackClient, SlackTransportError, browserSessionRejectedHint } from './slack-client.ts';
 import { RateLimiter } from './rate-limiter.ts';
 import { InvalidInputError } from './cli-errors.ts';
 import { fakeSlackFetch } from '../test-support/fake-slack.ts';
@@ -85,6 +85,31 @@ describe('browser-auth request shape', () => {
       ['unfurl_links', 'false'],
       ['limit', '5'],
     ]);
+  });
+
+  it("replays the session's stored User-Agent instead of the default", async () => {
+    const sent = answerWith(() => Response.json({ ok: true }));
+    const userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36';
+
+    await new SlackClient(
+      { ...browserConfig, user_agent: userAgent },
+      { rateLimiter: new RateLimiter({ maxConcurrent: 1, minIntervalMs: 0 }), retry: { maxRetries: 0 } },
+    ).request('auth.test', {});
+
+    expect((sent[0].init.headers as Record<string, string>)['User-Agent']).toBe(userAgent);
+  });
+
+  it('falls back to the default User-Agent when the stored one is unusable', async () => {
+    const sent = answerWith(() => Response.json({ ok: true }));
+
+    await new SlackClient(
+      { ...browserConfig, user_agent: 'Mozilla/5.0\r\nX-Injected: 1' },
+      { rateLimiter: new RateLimiter({ maxConcurrent: 1, minIntervalMs: 0 }), retry: { maxRetries: 0 } },
+    ).request('auth.test', {});
+
+    expect((sent[0].init.headers as Record<string, string>)['User-Agent']).toBe(
+      'Mozilla/5.0 (compatible; SlackCLI/0.1.0)',
+    );
   });
 
   it('sends a multipart body with no Content-Type when a param is a Blob', async () => {
@@ -175,6 +200,43 @@ describe('browser-auth error contract', () => {
     expect(error.message).toBe('Slack API error: HTTP error! status: 503');
     expect(error.httpStatus).toBe(503);
     expect(error.retryAfterMs).toBeUndefined();
+  });
+
+  it.each([401, 403])('names a fresh login as the fix for an HTTP %p, keeping the status (#568)', async (status) => {
+    answerWith(() => new Response('denied', { status }));
+
+    const error = await failureOf(client().request('auth.test', {}));
+
+    expect(error).toBeInstanceOf(SlackTransportError);
+    expect(error.message).toBe(`Slack API error: HTTP error! status: ${status}`);
+    expect(error.httpStatus).toBe(status);
+    expect(error.hint).toBe(browserSessionRejectedHint(status));
+    expect(error.hint).toContain(`HTTP ${status}`);
+    expect(error.hint).toContain('slackcli auth login-auto');
+    expect(error.hint).toContain('slackcli auth parse-curl');
+    expect(error.sessionRejected).toBe(true);
+  });
+
+  it.each([400, 404, 429, 500, 503])('gives an HTTP %p no session hint', async (status) => {
+    answerWith(() => new Response('nope', { status }));
+
+    const error = await failureOf(client().request('auth.test', {}));
+
+    expect(error).toBeInstanceOf(SlackTransportError);
+    expect(error.hint).toBeUndefined();
+    expect(error.sessionRejected).toBe(false);
+  });
+
+  it('gives a network failure no session hint', async () => {
+    globalThis.fetch = (async (): Promise<Response> => {
+      throw new TypeError('network down');
+    }) as unknown as typeof fetch;
+
+    const error = await failureOf(client().request('auth.test', {}));
+
+    expect(error.networkError).toBe(true);
+    expect(error.hint).toBeUndefined();
+    expect(error.sessionRejected).toBe(false);
   });
 
   it('wraps an ok:false payload as a Slack API error that carries the payload', async () => {
@@ -298,6 +360,7 @@ describe('browser-auth destination', () => {
     expect(error.message).toBe(`Slack API error: refused to follow a redirect (HTTP ${status}) with session credentials`);
     expect(error.httpStatus).toBe(status);
     expect(error.networkError).toBe(false);
+    expect(error.sessionRejected).toBe(false);
     expect(sent).toHaveLength(1);
     expect(waits).toEqual([]);
   });

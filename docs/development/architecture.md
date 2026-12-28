@@ -54,9 +54,9 @@ important thing to understand about this codebase.
 
 | | Standard | Browser |
 |---|---|---|
-| Tokens | `xoxb-*` / `xoxp-*` | `xoxd-*` cookie + `xoxc-*` token |
+| Credentials | `xoxb-*` / `xoxp-*` | `d` cookie with an `xoxd-*` value, `xoxc-*` token, and optional `dbd` cookie |
 | Transport | `@slack/web-api` `WebClient` | raw `fetch` to `<workspace_url>/api/<method>` |
-| Auth carried by | SDK bearer token | `Cookie: d=<urlencoded xoxd>` + `token` form field |
+| Auth carried by | SDK bearer token | `Cookie` header with `d` and optional `dbd`, plus the `token` form field |
 | Discriminated by | `config.auth_type === 'standard'` | `config.auth_type === 'browser'` |
 
 `SlackClient.request()` in `src/lib/slack-client.ts` is the fork:
@@ -162,7 +162,7 @@ endpoints. Each divergence is one method, and each is a deliberate trade:
 | `listDrafts` | `drafts.list` | throws — no public API exists |
 | `addEmoji`, `addEmojiAlias`, `removeEmoji` | `emoji.add` (multipart for an image), `emoji.remove` | throws — only the Enterprise Grid `admin.emoji.*` API exists |
 | `scheduleMessage`, `listScheduledMessages`, `deleteScheduledMessage` | throws — Slack answers `not_allowed_token_type` (`requireStandardAuth()`). Experimental opt-in (`--experimental-browser-scheduling`): the command calls `scheduleDraft` / `listScheduledDrafts` / `cancelScheduledDraft` in `drafts.ts` instead (`drafts.create` + `drafts.update`, `drafts.list`, `drafts.delete`) | `chat.scheduleMessage`, `chat.scheduledMessages.list`, `chat.deleteScheduledMessage` |
-| `listSavedItems` | `saved.list` | `stars.list` |
+| `listSavedItems` | `saved.list` (page size as `limit`, max 50; no `filter` = uncompleted items, `filter=completed` = completed ones) | `stars.list` |
 | `addSavedItem`, `updateSavedItem`, `deleteSavedItem` | `saved.add`, `saved.update`, `saved.delete` (one item: `item_type=message`, `item_id`, `ts`) | throws — `stars.*` is a different list |
 | `searchModules` | `search.modules` | list + client-side filter (capped at 1000) |
 | `getUnreadCounts` | `client.counts` (channels, DMs and the `threads` summary) | `conversations.list` unread fields — no thread equivalent |
@@ -213,9 +213,13 @@ metadata (`metadataOf()`) plus secrets (`storeCredentials()` /
   mutates the loaded document; `saveWorkspaces()` still does the one write.
 - `MacOSKeychainSecretStore` (macOS only) shells out to the `security` CLI
   (service `slackcli`, account `<profile key>:<token|xoxc|xoxd>`) rather than
-  an FFI binding — the `cdp-client.ts` trade-off again. Its `SecurityCliRunner`
-  is injectable, the same seam `cdp-client.test.ts` uses for an untestable
-  transport, so it is fully unit-tested without a real Mac or keychain.
+  an FFI binding — the `cdp-client.ts` trade-off again. A write never puts the
+  secret in argv: it runs `security -i` and sends the quoted
+  `add-generic-password` line on stdin (#515). Its `SecurityCliRunner` is
+  injectable, the same seam `cdp-client.test.ts` uses for an untestable
+  transport, so it is fully unit-tested without a real Mac or keychain;
+  `secret-store.keychain.test.ts` adds real round trips that run only on macOS
+  with `SLACKCLI_KEYCHAIN_TESTS=1` (the `keychain-tests` job in `test.yml`).
 - `get` returns `null` only when a secret does not exist. A backend that is
   unavailable or refuses access throws `SecretStoreError` (`reason`
   `unavailable` / `access_denied`); a record whose secret is missing surfaces as
@@ -331,14 +335,36 @@ Three modules, in order:
    all. The transport edge (`connectCdpSocket`) is kept a few lines long;
    everything decidable lives in `createCdpSession`, behind a `CdpSocket` seam so
    it unit-tests without a browser.
-3. **`browser-auth.ts`** — captures the pair. The `xoxc-*` token comes from
-   intercepted API requests (which proves it is live); the `xoxd-*` value comes
-   from the browser's cookie store, because the `d` cookie is `HttpOnly` and page
-   JavaScript cannot read it. It also reads `localConfig_v2` from localStorage to
+3. **`browser-auth.ts`** — captures the browser credentials. It reads the
+   `xoxc-*` token from intercepted API requests. It reads the `d` cookie and
+   optional `dbd` cookie from the browser's cookie store. It associates `dbd`
+   with workspaces whose API requests match the cookie's scope.
+   It also reads `localConfig_v2` from localStorage to
    enumerate workspaces the user is signed into but has not opened — that union
    is why one sign-in enrols every workspace. localStorage is Slack client
    internals and may change shape without notice, so a failure to read it
-   degrades to whatever interception found rather than failing the run.
+   degrades to whatever interception found rather than failing the run. Last,
+   it reads the page's `navigator.userAgent`; see below.
+
+**Shutdown order keeps the session on disk.** The profile persists so that later
+runs need no sign-in, which only works if the cookies Chrome wrote during the
+run reach `Default/Cookies`. `openBrowserSession().stop` first asks the browser
+to quit with `Browser.close`; when that is acknowledged, `stopBrowserProcess()`
+gives it `BROWSER_EXIT_GRACE_MS` to exit on its own before sending any signal.
+A SIGTERM during that shutdown discards the run's cookie changes on Chrome 158
+(#569). Only a browser that refuses or ignores the request is escalated to
+SIGTERM, then SIGKILL, and the profile's leftover helpers are swept last.
+
+**The session's User-Agent is part of the session.** Calling Slack with browser
+tokens under a different User-Agent looks like the session replayed from a
+second client, and stricter workspaces sign the account out everywhere (#105).
+So `login-auto` (`navigator.userAgent`) and `parse-curl` (the copied
+`User-Agent` header) hand it to `authenticateBrowser()`, which stores it as the
+non-secret `user_agent` field, and `browserUserAgent()` in `user-agent.ts`
+replays it on API calls and file downloads. `sanitizeUserAgent()` accepts
+printable ASCII only, because the value comes from pasted input or a web page
+and ends up in a header; anything else is dropped and the historical default
+is sent.
 
 Security invariants worth preserving if you work here: only `https://` URLs on a
 `slack.com` host are ever paired with the session cookie, and that check is
@@ -353,7 +379,7 @@ Each is dependency-free and pure, so each is directly testable:
 
 | Module | Job |
 |---|---|
-| `curl-parser.ts` | Pull `xoxd`/`xoxc` out of a DevTools cURL command. Handles URL-encoded tokens, `-b` / `--cookie` / `-H 'Cookie:'`, and enterprise Slack URLs. The most thoroughly tested file in the repo — use it as the model for new tests. |
+| `curl-parser.ts` | Extract the `d` and optional `dbd` cookies, the `xoxc` token, and the browser's `User-Agent` from a DevTools cURL command. Handles URL-encoded tokens and form bodies, `-b` / `--cookie` / `-H 'Cookie:'`, `--data` / `--data-raw` / `--data-binary` bodies, `\` line continuations (Firefox puts the body on its own line), and enterprise Slack URLs. |
 | `slack-url-parser.ts` | Normalise Slack URLs, permalinks, and timestamps into IDs. Also produces the workspace-mismatch warning. |
 | `mrkdwn.ts` | Slack mrkdwn → `rich_text` blocks, for drafts. |
 | `canvas-parser.ts` | Slack canvas (Quip-based) HTML → Markdown, zero dependencies. |
@@ -403,7 +429,9 @@ the error's type (`SlackAuthError`, the `CliError` family in `cli-errors.ts`,
 `SlackUrlParseError`, `SlackTransportError`) or from Slack's own code
 (`slackData.error`, attached by both transports) through `SLACK_CODE_MAP`, never
 from message text, and redacts credentials from `message` and `hint` with the
-log patterns. An error no command caught reaches `handleFatalError()`
+log patterns. A `SlackTransportError` is classified by its status, except one
+marked `sessionRejected` (a browser-auth HTTP 401/403, set only by the browser
+transport), which is `auth_failed` so scripts renew the session (#574). An error no command caught reaches `handleFatalError()`
 (`process-errors.ts`), which writes the same object when the `preAction` hook
 recorded `--json` (`setJsonErrorMode()`). The update notice is skipped once the
 exit code is non-zero, so the error object stays the last line of stderr.

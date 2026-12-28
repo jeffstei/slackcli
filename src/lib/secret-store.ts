@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { getLogger } from '@logtape/logtape';
 import type {
   AuthType,
+  DbdDownloadScope,
   SecretBackend,
   WorkspaceConfig,
   WorkspaceMetadata,
@@ -24,23 +25,24 @@ const logger = getLogger(['slackcli', 'secret-store']);
 // ---------------------------------------------------------------------------
 
 // The kinds of secret a workspace can hold. Standard auth has one token;
-// browser auth has the xoxc token plus the xoxd session cookie.
-export type CredentialKind = 'token' | 'xoxc' | 'xoxd';
+// browser auth has the xoxc token, the xoxd session cookie, and an optional dbd cookie.
+export type CredentialKind = 'token' | 'xoxc' | 'xoxd' | 'dbd';
 
 export const CREDENTIAL_KINDS: Record<AuthType, readonly CredentialKind[]> = {
   standard: ['token'],
-  browser: ['xoxc', 'xoxd'],
+  browser: ['xoxc', 'xoxd', 'dbd'],
 };
 
 // Every kind, for cleaning up after a record whose auth_type is missing or
 // unknown (a hand-edited or damaged file) — deleting an absent kind is a no-op.
-const ALL_CREDENTIAL_KINDS: readonly CredentialKind[] = ['token', 'xoxc', 'xoxd'];
+const ALL_CREDENTIAL_KINDS: readonly CredentialKind[] = ['token', 'xoxc', 'xoxd', 'dbd'];
 
 // Where each kind lives on a WorkspaceConfig record.
-const CREDENTIAL_FIELDS: Record<CredentialKind, 'token' | 'xoxc_token' | 'xoxd_token'> = {
+const CREDENTIAL_FIELDS: Record<CredentialKind, 'token' | 'xoxc_token' | 'xoxd_token' | 'dbd_cookie'> = {
   token: 'token',
   xoxc: 'xoxc_token',
   xoxd: 'xoxd_token',
+  dbd: 'dbd_cookie',
 };
 
 // A backend stores opaque string secrets under string keys.
@@ -106,7 +108,11 @@ export function parseSecretKey(key: string): { ref: string; kind: CredentialKind
 // Split a full config into the secrets it carries, keyed by kind.
 function credentialsOf(config: WorkspaceConfig): Array<[CredentialKind, string]> {
   if (config.auth_type === 'standard') return [['token', config.token]];
-  return [['xoxc', config.xoxc_token], ['xoxd', config.xoxd_token]];
+  const credentials: Array<[CredentialKind, string]> = [['xoxc', config.xoxc_token], ['xoxd', config.xoxd_token]];
+  const { dbd_cookie: dbd, dbd_download_scope: scope } = config;
+  // Keep the scope and cookie in one item so a Keychain refresh updates them together.
+  if (dbd !== undefined) credentials.push(['dbd', scope === undefined ? dbd : `${scope} ${dbd}`]);
+  return credentials;
 }
 
 // The config with its secrets removed — what is safe to keep as metadata.
@@ -115,7 +121,13 @@ export function metadataOf(config: WorkspaceConfig): WorkspaceMetadata {
     const { token: _token, ...metadata } = config;
     return metadata;
   }
-  const { xoxc_token: _xoxc, xoxd_token: _xoxd, ...metadata } = config;
+  const {
+    xoxc_token: _xoxc,
+    xoxd_token: _xoxd,
+    dbd_cookie: _dbd,
+    dbd_download_scope: _scope,
+    ...metadata
+  } = config;
   return metadata;
 }
 
@@ -124,9 +136,36 @@ export async function storeCredentials(
   store: SecretStore,
   ref: string,
   config: WorkspaceConfig,
+  restoreOnError = false,
 ): Promise<void> {
-  for (const [kind, value] of credentialsOf(config)) {
-    await store.set(secretKey(ref, kind), value);
+  const entries: Array<[string, string | null]> = credentialsOf(config).map(
+    ([kind, value]) => [secretKey(ref, kind), value],
+  );
+  if (config.auth_type === 'browser' && config.dbd_cookie === undefined) {
+    entries.push([secretKey(ref, 'dbd'), null]);
+  }
+  const previous = new Map<string, string | null>();
+  if (restoreOnError) {
+    for (const [key] of entries) {
+      previous.set(key, await store.get(key));
+    }
+  }
+  const written: string[] = [];
+  try {
+    for (const [key, value] of entries) {
+      if (value === null) await store.delete(key);
+      else await store.set(key, value);
+      written.push(key);
+    }
+  } catch (err) {
+    const restored = await Promise.allSettled(written.filter((key) => previous.has(key)).map((key) => {
+      const value = previous.get(key);
+      return value == null ? store.delete(key) : store.set(key, value);
+    }));
+    if (restored.some((result) => result.status === 'rejected')) {
+      throw new Error('Could not restore all previous browser credentials after a storage failure.', { cause: err });
+    }
+    throw err;
   }
 }
 
@@ -148,6 +187,7 @@ export async function loadCredentials(
   const secrets: Partial<Record<CredentialKind, string>> = {};
   for (const kind of kinds) {
     const value = await store.get(secretKey(ref, kind));
+    if (value === null && kind === 'dbd') continue;
     if (value === null) throw new MissingCredentialError(ref, kind);
     secrets[kind] = value;
   }
@@ -155,10 +195,14 @@ export async function loadCredentials(
   if (metadata.auth_type === 'standard') {
     return { ...metadata, token: secrets.token as string };
   }
+  const scopedDbd = secrets.dbd?.match(/^(api|workspace|files) (.+)$/);
+  const dbd = scopedDbd?.[2] ?? secrets.dbd;
   return {
     ...metadata,
     xoxc_token: secrets.xoxc as string,
     xoxd_token: secrets.xoxd as string,
+    ...(dbd !== undefined ? { dbd_cookie: dbd } : {}),
+    ...(scopedDbd ? { dbd_download_scope: scopedDbd[1] as DbdDownloadScope } : {}),
   };
 }
 
@@ -178,7 +222,7 @@ export async function deleteCredentials(
 // ---------------------------------------------------------------------------
 // FileSecretStore: the legacy backend. Secrets live inline on the profile's
 // record in the loaded workspaces.json document, under the same field names as
-// always (`token`, `xoxc_token`, `xoxd_token`). It mutates the in-memory
+// always (`token`, `xoxc_token`, `xoxd_token`), plus `dbd_cookie` when captured. It mutates the in-memory
 // document only; the caller persists it with saveWorkspaces(), which keeps the
 // file's 0600 mode and the one-write-per-command behaviour.
 // ---------------------------------------------------------------------------
@@ -227,12 +271,15 @@ export class FileSecretStore implements SecretStore {
 // MacOSKeychainSecretStore: shells out to the macOS `security` CLI rather than
 // adding an FFI binding to Security.framework — the same trade-off
 // cdp-client.ts made against Playwright, to stay inside the 150MB CI binary
-// budget with no extra dependency. `security add-generic-password -w <value>`
-// has no way to pass the secret except as an argv element, so it is briefly
-// visible to other processes on the same host via `ps`; that is a known,
-// documented limitation of the shell-out approach (see docs/user-guide), not
-// an oversight. Every item is stored under service "slackcli", account
-// `<profile key>:<token|xoxc|xoxd>` (secretKey()).
+// budget with no extra dependency. It also keeps /usr/bin/security, a stable
+// Apple-signed binary, as the app every item trusts, so a self-update of our
+// ad-hoc-signed binary never triggers a new Keychain prompt.
+//
+// A write never puts the secret in argv (#515): `security -i` reads the
+// `add-generic-password` command line from stdin instead, so `ps` sees only
+// `security -i`. Reads and deletes carry no secret and pass plain argv. Every
+// item is stored under service "slackcli", account
+// `<profile key>:<token|xoxc|xoxd|dbd>` (secretKey()).
 // ---------------------------------------------------------------------------
 
 const KEYCHAIN_SERVICE = 'slackcli';
@@ -246,14 +293,19 @@ export interface SecurityCliResult {
   stderr: string;
 }
 
-// Runs the `security` CLI with the given arguments. Injectable so tests never
-// need a real macOS keychain — see cdp-client.test.ts for the same pattern
-// applied to an untestable transport.
-export type SecurityCliRunner = (args: string[]) => Promise<SecurityCliResult>;
+// Runs the `security` CLI with the given arguments, writing `input` (if any) to
+// its stdin and then closing it. Injectable so tests never need
+// a real macOS keychain — see cdp-client.test.ts for the same pattern applied
+// to an untestable transport.
+export type SecurityCliRunner = (args: string[], input?: string) => Promise<SecurityCliResult>;
 
-export const runSecurityCli: SecurityCliRunner = (args) =>
+export const runSecurityCli: SecurityCliRunner = (args, input) =>
   new Promise((resolve) => {
-    const proc = spawn('security', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn('security', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    // A spawn failure surfaces through proc's 'error' below; this only stops
+    // the matching EPIPE on stdin from being thrown as unhandled.
+    proc.stdin.on('error', () => {});
+    proc.stdin.end(input ?? '');
     let stdout = '';
     let stderr = '';
 
@@ -272,6 +324,53 @@ export const runSecurityCli: SecurityCliRunner = (args) =>
       resolve({ code: code ?? -1, stdout: stdout.trim(), stderr: stderr.trim() });
     });
   });
+
+// `security -i` reads each command line into a fixed 4096-byte buffer and runs
+// whatever overflows it as a further command, so a line must fit with room for
+// its terminating newline (SecurityTool/macOS/security.c, MAX_LINE_LEN).
+const SECURITY_MAX_LINE_BYTES = 4095;
+
+// Quote one argument for the `security -i` line parser (split_line() in
+// SecurityTool/macOS/security.c): inside double quotes, a backslash makes the
+// next byte literal, so escaping `\` and `"` is enough. A line break would end
+// the command early and a NUL would truncate it, so both are refused rather
+// than encoded.
+function quoteSecurityArg(arg: string, what: string): string {
+  if (/[\0\n\r]/.test(arg)) {
+    throw new Error(`Cannot store ${what} in the Keychain: it contains a line break or NUL character`);
+  }
+  const escaped = arg.replace(/[\\"]/g, String.raw`\$&`);
+  return `"${escaped}"`;
+}
+
+// `security find-generic-password -w` prints a value as hex as soon as it holds
+// a byte outside printable ASCII, so such a value could be written but never
+// read back as itself. Slack credentials are printable ASCII; anything else is
+// refused at write time instead of being silently corrupted on read.
+function assertPrintableAscii(value: string, key: string): void {
+  if (!/^[\x20-\x7e]*$/.test(value)) {
+    throw new Error(
+      `Cannot store the value for "${key}" in the Keychain: it contains a character outside printable ASCII`,
+    );
+  }
+}
+
+// The stdin line `security -i` runs for a write. -U updates an existing item in
+// place rather than failing with "already exists" (needed for token refresh).
+function addGenericPasswordLine(key: string, value: string): string {
+  assertPrintableAscii(value, key);
+  const line = [
+    'add-generic-password',
+    '-a', quoteSecurityArg(key, `"${key}"`),
+    '-s', KEYCHAIN_SERVICE,
+    '-w', quoteSecurityArg(value, `the value for "${key}"`),
+    '-U',
+  ].join(' ');
+  if (Buffer.byteLength(line, 'utf8') >= SECURITY_MAX_LINE_BYTES) {
+    throw new Error(`Cannot store the value for "${key}" in the Keychain: it is too long`);
+  }
+  return `${line}\n`;
+}
 
 function isNotFound(result: SecurityCliResult): boolean {
   return result.code === SEC_ITEM_NOT_FOUND || /could not be found/i.test(result.stderr);
@@ -340,11 +439,9 @@ export class MacOSKeychainSecretStore implements SecretStore {
 
   async set(key: string, value: string): Promise<void> {
     this.assertAvailable();
-    // -U: update in place if an entry for this service+account already exists,
-    // rather than failing with "already exists" (needed for token refresh).
-    const result = await this.run([
-      'add-generic-password', '-a', key, '-s', KEYCHAIN_SERVICE, '-w', value, '-U',
-    ]);
+    // The secret goes through stdin, never argv (#515). `security -i` exits
+    // with the status of the last command it ran, which is this one.
+    const result = await this.run(['-i'], addGenericPasswordLine(key, value));
     if (result.code !== 0) throw keychainError(result, `write "${key}"`);
   }
 
@@ -399,5 +496,9 @@ export function credentialsMatch(a: WorkspaceConfig, b: WorkspaceConfig): boolea
   if (a.auth_type === 'standard') {
     return b.auth_type === 'standard' && a.token === b.token;
   }
-  return b.auth_type === 'browser' && a.xoxc_token === b.xoxc_token && a.xoxd_token === b.xoxd_token;
+  return b.auth_type === 'browser'
+    && a.xoxc_token === b.xoxc_token
+    && a.xoxd_token === b.xoxd_token
+    && a.dbd_cookie === b.dbd_cookie
+    && a.dbd_download_scope === b.dbd_download_scope;
 }

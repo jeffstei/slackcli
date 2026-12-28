@@ -52,6 +52,14 @@ slackcli auth whoami --workspace=acme   # one specific profile
   [the table below](#authentication-failed-for-profile--invalid_auth-not_authed-token_expired-token_revoked-account_inactive).
 - `Status: unreachable` (exit code `1`): Slack did not answer, so nothing was
   learned about the credentials. Check the network, proxy or VPN and try again.
+  The exception is a browser login answered with HTTP `401` or `403`: Slack
+  refused the browser session itself, usually because it expired (the captured
+  `dbd` cookie can expire as soon as 30 minutes after sign-in). The error keeps
+  the status and its hint names the fix: run `slackcli auth login-auto` again,
+  which re-captures the session from the dedicated browser profile, often
+  without a new sign-in, or import a fresh cURL command with
+  `slackcli auth parse-curl`. Other commands failing the same way print the
+  same hint, and under `--json` report code `auth_failed` with it as `hint`.
 
 It also shows which profile was selected and by what (`--workspace`,
 `SLACKCLI_WORKSPACE`, or the stored default), which settles "am I pointed at the
@@ -87,6 +95,10 @@ deleted: log in to that workspace again. Details in
   `slackcli auth login-auto --headless`, or re-run `parse-curl` / `login-browser`
   with fresh values.
 - The workspace URL must be `https://yourteam.slack.com`.
+- If using SlackCLI signs you out of the desktop app or the browser, log in
+  again with `slackcli auth login-auto` or `auth parse-curl`, so SlackCLI uses
+  the same User-Agent as your browser session. See
+  [why the User-Agent matters](authentication.md#why-slackcli-reuses-your-browsers-user-agent).
 
 ## `Authentication failed for profile …` (`invalid_auth`, `not_authed`, `token_expired`, `token_revoked`, `account_inactive`)
 
@@ -163,8 +175,8 @@ Clipboard access uses `pbpaste` (macOS), PowerShell (Windows), and
 
 ## `Clipboard content does not appear to be a cURL command`
 
-Copy the request from DevTools with **Copy → Copy as cURL** (not "Copy link" or
-"Copy response"). "Copy as cURL (bash)" and "(cmd)" both work.
+Copy the request from DevTools with **Copy → Copy as cURL** (Firefox: **Copy
+Value → Copy as cURL**), not "Copy link" or "Copy response". "Copy as cURL (bash)" and "(cmd)" both work.
 
 ## Canvas read says authentication expired
 
@@ -186,7 +198,25 @@ Slack API exposes. Read the thread instead:
 slackcli conversations read C1234567890 --thread-ts=<parent-ts>
 ```
 
-Browser auth does not have this limitation.
+Browser auth does not have this limitation, except after an Enterprise Grid
+migration (below).
+
+## `conversations get` fails with `team_is_restricted`
+
+After a workspace moves into an Enterprise Grid org, Slack refuses the
+single-message lookup for a browser login saved for the workspace (`T…`), while
+`conversations read`, `search` and `unread` keep working with it. `get` (and
+`messages edit`, which reads the message first) then falls back to
+`conversations.history`, so top-level messages (and replies also sent to the
+channel) still resolve; any other thread reply does not, and the command fails with `permission_denied` / `team_is_restricted`.
+Log in to the org and make it the default:
+
+```bash
+slackcli auth list                     # the org shows as an E… ID
+slackcli auth set-default <org-id>
+```
+
+Or pass `--workspace <org-id>` for one command.
 
 ## Drafts fail with `requires browser authentication`
 

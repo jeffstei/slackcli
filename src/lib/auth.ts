@@ -13,6 +13,7 @@ import {
 import type {
   StandardAuthConfig,
   BrowserAuthConfig,
+  DbdDownloadScope,
   WorkspaceConfig,
   SecretBackend,
   IdentityResult,
@@ -22,6 +23,7 @@ import type {
   SlackAuthTestResponse,
 } from '../types/index.ts';
 import { extractSlackWorkspaceName } from './curl-parser.ts';
+import { sanitizeUserAgent } from './user-agent.ts';
 import {
   captureSlackTokens,
   openBrowserSession,
@@ -109,14 +111,31 @@ export async function authenticateStandard(
   }
 }
 
+/** Optional inputs of `authenticateBrowser`, named so that same-typed strings
+ *  cannot be passed in the wrong order. */
+export interface BrowserAuthOptions {
+  workspaceName?: string;
+  profile?: string;
+  /** Defaults to `'file'`. */
+  secretBackend?: SecretBackend;
+  userAgent?: string;
+  dbdCookie?: string;
+  dbdDownloadScope?: DbdDownloadScope;
+}
+
 // Authenticate with browser tokens
 export async function authenticateBrowser(
   xoxdToken: string,
   xoxcToken: string,
   workspaceUrl: string,
-  workspaceName?: string,
-  profile?: string,
-  secretBackend: SecretBackend = 'file'
+  {
+    workspaceName,
+    profile,
+    secretBackend = 'file',
+    userAgent,
+    dbdCookie,
+    dbdDownloadScope,
+  }: BrowserAuthOptions = {},
 ): Promise<AuthResult> {
   // Refused before the tokens go anywhere (#513); the canonical origin is what
   // gets stored, so a trailing slash never reaches the API base.
@@ -138,7 +157,13 @@ export async function authenticateBrowser(
     auth_type: 'browser',
     xoxd_token: xoxdToken,
     xoxc_token: xoxcToken,
+    ...(dbdCookie !== undefined ? { dbd_cookie: dbdCookie } : {}),
+    ...(dbdDownloadScope !== undefined ? { dbd_download_scope: dbdDownloadScope } : {}),
   };
+  // Stored only when usable, so the client never replays a bad header and the
+  // verifying call below already looks like the session's own browser.
+  const sessionUserAgent = sanitizeUserAgent(userAgent);
+  if (sessionUserAgent) tempConfig.user_agent = sessionUserAgent;
 
   const client = new SlackClient(tempConfig);
 
@@ -289,7 +314,7 @@ function sessionRefused(enrolment: Enrolment): boolean {
 
 /** Verify and persist each captured workspace through `authenticateBrowser`. */
 async function enrolCapturedWorkspaces(
-  capture: { xoxd: string; workspaces: CapturedWorkspace[] },
+  capture: { xoxd: string; workspaces: CapturedWorkspace[]; userAgent?: string },
   secretBackend: SecretBackend
 ): Promise<Enrolment> {
   const saved: WorkspaceConfig[] = [];
@@ -316,9 +341,13 @@ async function enrolCapturedWorkspaces(
         capture.xoxd,
         workspace.xoxc,
         workspace.workspaceUrl,
-        workspace.teamName,
-        undefined,
-        secretBackend
+        {
+          workspaceName: workspace.teamName,
+          secretBackend,
+          userAgent: capture.userAgent,
+          dbdCookie: workspace.dbd,
+          dbdDownloadScope: workspace.dbdDownloadScope,
+        },
       );
       saved.push(config);
     } catch (err: any) {

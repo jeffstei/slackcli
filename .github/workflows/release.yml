@@ -91,7 +91,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.VERSION }}
-        run: bun build --compile --minify --bytecode --splitting --format=esm --target=${{ matrix.target }} --define "__APP_VERSION__=\"$VERSION\"" src/index.ts --outfile dist/${{ matrix.artifact }}
+        run: bun build --compile --no-compile-autoload-dotenv --minify --bytecode --splitting --format=esm --target=${{ matrix.target }} --define "__APP_VERSION__=\"$VERSION\"" src/index.ts --outfile dist/${{ matrix.artifact }}
 
       - name: Ad-hoc sign macOS binary
         if: runner.os == 'macOS'
@@ -195,7 +195,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           files: release/*
           generate_release_notes: true
@@ -208,6 +208,9 @@ jobs:
     name: Update Homebrew Formula
     needs: release
     runs-on: ubuntu-latest
+    # Holds the Homebrew publisher App's credentials. It admits v* tags only, so
+    # no other branch's workflow can read them.
+    environment: publish
     # No write access to THIS repo is needed; the cross-repo write to
     # homebrew-tap is authorized solely by the token in GH_TOKEN below.
     permissions:
@@ -218,12 +221,13 @@ jobs:
       # long-lived HOMEBREW_TAP_TOKEN PAT (#52).
       - name: Mint Homebrew tap token
         id: tap_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.HOMEBREW_TAP_APP_CLIENT_ID }}
           private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
           owner: shaharia-lab
           repositories: homebrew-tap
+          permission-contents: write
 
       - name: Update Homebrew formulas
         env:
