@@ -69,6 +69,12 @@ const MESSAGE_ID_FORMATS_NOTE =
   '--channel-id takes a channel ID, a Slack URL or a channel name; --timestamp takes 1712345678.123456 or p1712345678123456.';
 
 // --help content, kept apart from the command chains below (#324).
+// jeffstei fork: --no-unfurl on send-draft and schedule as well as send.
+const NO_UNFURL_FORK_NOTE =
+  '--no-unfurl sends unfurl_links=false and unfurl_media=false so links stay clickable but render no ' +
+  'preview card. It is not supported with --experimental-browser-scheduling on a browser session.';
+const NO_UNFURL_OPTION_DESCRIPTION = 'Suppress link and media preview cards (unfurl_links and unfurl_media false)';
+
 // Experimental (jeffstei fork): scheduled messages on browser sessions, through
 // Slack's undocumented drafts.* methods. Off unless a command is given the flag.
 const EXPERIMENTAL_SCHEDULING_FLAG = '--experimental-browser-scheduling';
@@ -289,6 +295,7 @@ const HELP = {
       'Exception to the rule above: the draft is read (drafts.list) before the prompt, so a refusal ' +
         'still makes that one read call, but posts nothing.',
       'Scheduled drafts, drafts with files, empty drafts and drafts with several destinations are refused before posting.',
+      NO_UNFURL_FORK_NOTE,
     ],
   },
   deleteDraft: {
@@ -340,6 +347,7 @@ const HELP = {
       MESSAGE_TEXT_NOTE,
       STDIN_NOTE,
       'With --blocks the message text is the notification fallback.',
+      NO_UNFURL_FORK_NOTE,
       'Schedules immediately, with no confirmation prompt.',
       'A dry run to a user ID does not open the DM; it previews the user as the target.',
       EXPERIMENTAL_SCHEDULING_NOTE,
@@ -1203,6 +1211,8 @@ export function createMessagesCommand(): Command {
   describeCommand(messages.command('send-draft'), HELP.sendDraft)
     .argument('<draft-id>', 'ID returned by messages draft or list-drafts')
     .option('--yes', 'Confirm sending without a prompt', false)
+    // Commander stores the negated flag as options.unfurl (default true).
+    .option('--no-unfurl', NO_UNFURL_OPTION_DESCRIPTION)
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the posted message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
@@ -1219,7 +1229,7 @@ export function createMessagesCommand(): Command {
               client,
               'send draft',
               { kind: 'channel', id: channelId, thread_ts: threadTs },
-              { draft_id: draftId, text, blocks },
+              { draft_id: draftId, text, blocks, ...(options.unfurl === false ? NO_UNFURL : {}) },
               { lookupName: true },
             ),
             options.json,
@@ -1232,7 +1242,7 @@ export function createMessagesCommand(): Command {
           return;
         }
         spinner.start('Sending draft...');
-        const result = await sendDraft(client, draftId, draft);
+        const result = await sendDraft(client, draftId, draft, options.unfurl === false ? NO_UNFURL : {});
         if (result.cleanup_error) {
           spinner.fail('Draft posted, but cleanup failed');
           if (options.json) writeJson(result);
@@ -1293,6 +1303,7 @@ export function createMessagesCommand(): Command {
     .option('--blocks <json|@file>', 'Block Kit JSON array, inline or loaded from @file')
     .option('--at <time>', 'When to post: Unix seconds, ISO 8601 with an offset, or a local "YYYY-MM-DD HH:MM"')
     .option('--in <duration>', 'How long from now to post: 45m, 2h, 3d, 1h30m')
+    .option('--no-unfurl', NO_UNFURL_OPTION_DESCRIPTION)
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the scheduled message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
@@ -1311,6 +1322,12 @@ export function createMessagesCommand(): Command {
           if (blocks && usesBrowserDrafts(resolved, experimental)) {
             throw new InvalidInputError(`--blocks is not supported with ${EXPERIMENTAL_SCHEDULING_FLAG}`);
           }
+          if (options.unfurl === false && usesBrowserDrafts(resolved, experimental)) {
+            throw new InvalidInputError(
+              `--no-unfurl is not supported with ${EXPERIMENTAL_SCHEDULING_FLAG}`,
+              'Slack drafts take no unfurl settings. Drop --no-unfurl, or schedule with an app token.',
+            );
+          }
         });
 
         if (options.dryRun) {
@@ -1320,7 +1337,7 @@ export function createMessagesCommand(): Command {
               client,
               'schedule message',
               recipientTarget(recipientId, target.threadTs),
-              { post_at: postAt, text: message, blocks },
+              { post_at: postAt, text: message, blocks, ...(options.unfurl === false ? NO_UNFURL : {}) },
               { lookupName: true },
             ),
             options.json,
@@ -1336,6 +1353,7 @@ export function createMessagesCommand(): Command {
           : await client.scheduleMessage(channelId, message, postAt, {
             thread_ts: target.threadTs,
             blocks,
+            ...(options.unfurl === false ? NO_UNFURL : {}),
           });
         const scheduled = {
           channel_id: channelId,

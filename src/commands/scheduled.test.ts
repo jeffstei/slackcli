@@ -257,11 +257,23 @@ describe('scheduled messages (#379)', () => {
       expect(calls).toEqual([]);
     });
 
+    it('sends unfurl_links and unfurl_media false only with --no-unfurl', async () => {
+      const postAt = String(nowSeconds() + 3600);
+      await runJson([...base, '--at', postAt]);
+      stdout = '';
+      await runJson([...base, '--at', postAt, '--no-unfurl']);
+
+      const sent = calls.filter((call) => call.method === 'chat.scheduleMessage').map((call) => call.params);
+      expect(sent[0]).not.toHaveProperty('unfurl_links');
+      expect(sent[0]).not.toHaveProperty('unfurl_media');
+      expect(sent[1]).toMatchObject({ unfurl_links: false, unfurl_media: false });
+    });
+
     it('offers no --file', () => {
       const schedule = createMessagesCommand().commands.find((cmd) => cmd.name() === 'schedule')!;
       expect(schedule.options.map((option) => option.long)).toEqual([
         '--recipient-id', '--message', '--message-file', '--thread-ts', '--permalink', '--blocks',
-        '--at', '--in', '--workspace', '--json', '--dry-run', '--experimental-browser-scheduling',
+        '--at', '--in', '--no-unfurl', '--workspace', '--json', '--dry-run', '--experimental-browser-scheduling',
       ]);
     });
 
@@ -639,6 +651,16 @@ describe('scheduled messages (#379)', () => {
             { channel_id: 'C0123456789', thread_ts: '1791000000.000100', broadcast: false },
           ]);
         }
+      });
+
+      it('refuses --no-unfurl before any Slack call', async () => {
+        const error = await failJson(
+          ['schedule', '--recipient-id', 'C0123456789', '--message', 'hi', '--in', '1h', '--no-unfurl', FLAG],
+          BROWSER,
+        );
+        expect(error).toMatchObject({ code: 'invalid_input', retryable: false });
+        expect(error.message).toContain('--no-unfurl is not supported with --experimental-browser-scheduling');
+        expect(calls).toEqual([]);
       });
 
       it('refuses --blocks before any Slack call', async () => {

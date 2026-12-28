@@ -435,7 +435,8 @@ slackcli messages delete-draft Dr1234567890 --workspace=rafael --yes --json
 channel and `thread_ts` (if present), then deletes the draft. `--json` returns
 `{channel_id, ts, permalink?}` like `messages send`. A failed permalink lookup
 omits that field. Scheduled drafts, drafts with files, empty drafts, and drafts
-with multiple destinations are refused before posting. `delete-draft` removes the
+with multiple destinations are refused before posting. Add `--no-unfurl` to post
+it without link or media previews (this fork). `delete-draft` removes the
 specified draft without posting; with `--json` it returns
 `{draft_id, deleted: true}`.
 
@@ -549,7 +550,8 @@ Scheduled for Mon 12 Oct 2026, 09:50 CEST
 
 It takes the target and content options of [`messages send`](#messages-send)
 (`--recipient-id`, `--thread-ts`, `--permalink`, `--message`, `--message-file`,
-`--blocks`) except `--file`: Slack cannot attach a file to a scheduled message.
+`--blocks`, and in this fork `--no-unfurl`) except `--file`: Slack cannot attach
+a file to a scheduled message.
 Like `send`, it does not ask for confirmation; use `--dry-run` to check the
 target and the resolved time first.
 
@@ -584,6 +586,8 @@ slackcli messages delete-scheduled Dr0123456789 --yes --experimental-browser-sch
   the Slack app, and `delete-scheduled` cancels one by deleting the draft.
   Unscheduled drafts are not listed or deleted here; use
   [`list-drafts`](#messages-list-drafts) and `delete-draft` for those.
+- `--no-unfurl` is not supported (`invalid_input`): Slack drafts take no unfurl
+  settings.
 - `--blocks` is not supported; the message text is converted as for
   [`messages draft`](#messages-draft).
 - A write Slack does not answer (a network failure or a 5xx) is **not
