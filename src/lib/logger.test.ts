@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Command, InvalidArgumentError } from 'commander';
@@ -579,6 +579,83 @@ describe('installUsageErrorLogging', () => {
 describe('process integration', () => {
   const root = join(import.meta.dir, '..', '..');
 
+  function isolatedEnv(
+    dir: string,
+    level: string,
+    inherited: Readonly<Record<string, string | undefined>> = process.env,
+  ): Record<string, string> {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(inherited)) {
+      if (value !== undefined && ['path', 'pathext', 'systemroot', 'windir', 'comspec'].includes(key.toLowerCase())) {
+        env[key] = value;
+      }
+    }
+    const roaming = join(tmp, 'roaming');
+    const local = join(tmp, 'local');
+    const temp = join(tmp, 'temp');
+    for (const path of [roaming, local, temp]) mkdirSync(path, { recursive: true });
+    return {
+      ...env,
+      HOME: tmp,
+      USERPROFILE: tmp,
+      APPDATA: roaming,
+      LOCALAPPDATA: local,
+      TEMP: temp,
+      TMP: temp,
+      SLACKCLI_NO_UPDATE_NOTIFIER: '1',
+      SLACKCLI_LOG_DIR: dir,
+      SLACKCLI_LOG_LEVEL: level,
+    };
+  }
+
+  it('isolates the actual child home and config without inheriting ambient authentication', () => {
+    const ambient = ['SLACKCLI_TOKEN', 'SLACK_BOT_TOKEN', 'SLACKCLI_WORKSPACE', 'SLACKCLI_BROWSER_PROFILE',
+      'GH_TOKEN', 'GITHUB_TOKEN', 'NODE_OPTIONS', 'BUN_OPTIONS'];
+    const env = isolatedEnv(join(tmp, 'logs'), '', {
+      ...process.env,
+      ...Object.fromEntries(ambient.map((key) => [key, 'synthetic-not-an-actual-credential'])),
+      HOME: 'unrelated-home',
+      USERPROFILE: 'unrelated-profile',
+      APPDATA: 'unrelated-roaming',
+      LOCALAPPDATA: 'unrelated-local',
+    });
+    for (const key of ambient) expect(env[key]).toBeUndefined();
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+      import { homedir } from 'node:os';
+      if (homedir() !== process.env.HOME) throw new Error('Home isolation failed');
+      const { loadWorkspaces } = await import('./src/lib/workspaces.ts');
+      console.log(JSON.stringify({
+        home: homedir(), roaming: process.env.APPDATA, local: process.env.LOCALAPPDATA,
+        workspaces: Object.keys((await loadWorkspaces()).workspaces).length,
+      }));
+    `], { cwd: root, env });
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.toString()).toBe('');
+    expect(JSON.parse(result.stdout.toString())).toEqual({
+      home: tmp, roaming: join(tmp, 'roaming'), local: join(tmp, 'local'), workspaces: 0,
+    });
+  });
+
+  it('disables dotenv loading for both inline and run subprocesses', () => {
+    const dir = join(tmp, 'dotenv');
+    mkdirSync(dir);
+    writeFileSync(join(dir, '.env'), 'SLACKCLI_TOKEN=synthetic-dotenv-sentinel\n');
+    const code = 'console.log(JSON.stringify({ loaded: process.env.SLACKCLI_TOKEN === "synthetic-dotenv-sentinel" }));';
+    const script = join(dir, 'sentinel.ts');
+    writeFileSync(script, code);
+    for (const mode of [['-e', code], ['run', script]]) {
+      for (const disabled of [false, true]) {
+        const result = Bun.spawnSync(
+          [process.execPath, ...(disabled ? ['--no-env-file'] : []), ...mode],
+          { cwd: dir, env: isolatedEnv(join(tmp, 'logs'), '') },
+        );
+        expect(result.exitCode).toBe(0);
+        expect(result.stderr.toString()).toBe('');
+        expect(JSON.parse(result.stdout.toString())).toEqual({ loaded: !disabled });
+      }
+    }
+  });
+
   it('keeps a record logged right before process.exit(1)', () => {
     const dir = join(tmp, 'logs');
     const script = join(tmp, 'exit.ts');
@@ -595,7 +672,7 @@ describe('process integration', () => {
 
     // --no-install stops Bun from fetching a bare import out of its global
     // cache, which is what hid the bare import on Linux (#427).
-    const result = Bun.spawnSync([process.execPath, '--no-install', script], { cwd: root });
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', script], { cwd: root, env: isolatedEnv(dir, '') });
 
     expect(result.exitCode).toBe(1);
     const lines = readLines(join(dir, LOG_FILE_NAME));
@@ -605,18 +682,18 @@ describe('process integration', () => {
   it('never writes logs to stdout, even at trace with -v', () => {
     const dir = join(tmp, 'logs');
     const result = Bun.spawnSync(
-      [process.execPath, 'run', join(root, 'src/index.ts'), 'team', 'info', '--json', '-v'],
+      [process.execPath, '--no-env-file', 'run', join(root, 'src/index.ts'), 'team', 'info', '--json', '-v'],
       {
         cwd: root,
-        // Blank token variables: a token in the developer's shell would let the
-        // command reach Slack.
-        env: { ...process.env, HOME: tmp, SLACKCLI_LOG_DIR: dir, SLACKCLI_LOG_LEVEL: 'trace', SLACKCLI_TOKEN: '', SLACK_BOT_TOKEN: '' },
+        env: isolatedEnv(dir, 'trace'),
       },
     );
 
     // No workspace is configured under the temporary HOME, so the command
     // fails before any API call — after logging has been configured.
     expect(result.stdout.toString()).toBe('');
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain('No workspace configured.');
     expect(result.stderr.toString()).toContain('session_start');
     const header = readLines(join(dir, LOG_FILE_NAME))[0]!;
     expect(header.properties).toMatchObject({
@@ -628,8 +705,8 @@ describe('process integration', () => {
 
   it('warns once about an invalid SLACKCLI_LOG_LEVEL, naming the level actually used', () => {
     const run = (extra: string[]) => Bun.spawnSync(
-      [process.execPath, 'run', join(root, 'src/index.ts'), 'team', 'info', ...extra],
-      { cwd: root, env: { ...process.env, HOME: tmp, SLACKCLI_LOG_DIR: join(tmp, 'logs'), SLACKCLI_LOG_LEVEL: 'loud', SLACKCLI_TOKEN: '', SLACK_BOT_TOKEN: '' } },
+      [process.execPath, '--no-env-file', 'run', join(root, 'src/index.ts'), 'team', 'info', ...extra],
+      { cwd: root, env: isolatedEnv(join(tmp, 'logs'), 'loud') },
     ).stderr.toString();
 
     const quiet = run([]);
@@ -648,8 +725,8 @@ describe('process integration', () => {
     expect(programSource.lastIndexOf('program.addCommand(')).toBeLessThan(programSource.indexOf('installUsageErrorHint(program'));
 
     const run = (args: string[], dir: string) => Bun.spawnSync(
-      [process.execPath, 'run', join(root, 'src/index.ts'), ...args],
-      { cwd: root, env: { ...process.env, HOME: tmp, SLACKCLI_LOG_DIR: dir, SLACKCLI_LOG_LEVEL: '' } },
+      [process.execPath, '--no-env-file', 'run', join(root, 'src/index.ts'), ...args],
+      { cwd: root, env: isolatedEnv(dir, '') },
     );
 
     for (const group of groups) {
@@ -674,8 +751,8 @@ describe('process integration', () => {
   it('logs a usage error with unchanged stderr and exit code, and help/version write nothing', () => {
     const dir = join(tmp, 'logs');
     const run = (args: string[]) => Bun.spawnSync(
-      [process.execPath, 'run', join(root, 'src/index.ts'), ...args],
-      { cwd: root, env: { ...process.env, HOME: tmp, SLACKCLI_LOG_DIR: dir, SLACKCLI_LOG_LEVEL: '' } },
+      [process.execPath, '--no-env-file', 'run', join(root, 'src/index.ts'), ...args],
+      { cwd: root, env: isolatedEnv(dir, '') },
     );
 
     for (const args of [['--help'], ['messages', '--help'], ['help', 'messages'], ['--version']]) {

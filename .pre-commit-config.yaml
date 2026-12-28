@@ -31,13 +31,13 @@ repos:
       - id: bun-type-check
         name: TypeScript type check
         language: system
-        entry: bun run type-check
+        entry: bun --no-env-file run type-check
         pass_filenames: false
         types: [ts]
 
       - id: bun-test
         name: Run tests
         language: system
-        entry: bun test
+        entry: bun --no-env-file test
         pass_filenames: false
         types: [ts]

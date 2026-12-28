@@ -25,6 +25,10 @@ change to them must land in both places: the shared flags are `COMPILE_FLAGS`
 in `scripts/build.ts`, and `scripts/build.test.ts` fails when the release
 step's `bun build` line is missing one of them.
 
+The wrapper runs the Bun executing it (`process.execPath`), not whatever `bun`
+is on `PATH`. On Windows that can be an npm `.cmd` shim, which may be a
+different Bun from the one the version check approved.
+
 `--no-compile-autoload-dotenv` stops the binary from loading a `.env` in the
 directory it runs in, which Bun does by default for standalone executables. A
 project's `.env` would otherwise set `SLACK_BOT_TOKEN` or `SLACKCLI_WORKSPACE`

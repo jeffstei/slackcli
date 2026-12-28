@@ -783,7 +783,7 @@ describe('writeJson', () => {
       ora('working').start().succeed('done');
       writeJson(${buildPayload});
     `;
-    const proc = Bun.spawn(['bun', '-e', script], { stdout: 'pipe', stderr: 'ignore' });
+    const proc = Bun.spawn([process.execPath, '-e', script], { stdout: 'pipe', stderr: 'ignore' });
     const out = await new Response(proc.stdout).text();
     await proc.exited;
 
@@ -1179,6 +1179,8 @@ describe('formatIdentity', () => {
     workspace_name: 'Acme Corp',
     auth_type: 'browser',
     source: 'default',
+    authenticated_workspace_id: 'T123',
+    authenticated_enterprise_id: null,
   } as const;
 
   it('prints the workspace, profile, user, auth type, source and status of a verified identity', () => {

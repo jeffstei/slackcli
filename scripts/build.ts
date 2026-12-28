@@ -67,8 +67,10 @@ export function buildCommand(args: string[], version: string): string[] {
   const outfile = outfileArg?.slice('--outfile='.length) ?? 'dist/slackcli';
   const extraArgs = args.filter((a) => !a.startsWith('--outfile='));
   const hasTarget = extraArgs.some((a) => a.startsWith('--target='));
+  // The running Bun, not whatever `bun` is on PATH: on Windows that can be an
+  // npm .cmd shim, and it may not be the Bun checkBunVersion() just approved.
   return [
-    'bun',
+    process.execPath,
     'build',
     ...COMPILE_FLAGS,
     ...(hasTarget ? [] : ['--sourcemap']),

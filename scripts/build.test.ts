@@ -82,7 +82,7 @@ describe('buildCommand', () => {
 
   it('builds src/index.ts with the shared flags, a sourcemap, the version and the default outfile', () => {
     expect(buildCommand([], '1.2.3')).toEqual([
-      'bun',
+      process.execPath,
       'build',
       ...COMPILE_FLAGS,
       '--sourcemap',

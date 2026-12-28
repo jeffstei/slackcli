@@ -108,6 +108,17 @@ round-trips real items through the `security` CLI, so it is skipped unless the
 platform is macOS and `SLACKCLI_KEYCHAIN_TESTS=1` is set. It writes to the
 default keychain under run-unique account names and deletes them afterwards.
 
+**Isolate subprocess environments too.** Do not spread the developer's
+environment into CLI tests. Allowlist only required executable/system variables,
+set fresh `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP`, and
+disable update checks. Omit ambient authentication, workspace, browser-profile
+and runtime-injection variables. On Windows, changing `HOME` alone does not
+isolate `node:os.homedir()`. Also pass Bun's `--no-env-file` so its startup loader
+cannot restore auth variables from the working directory after env construction.
+The hooks disable automatic dotenv loading too. The logger process tests verify
+the actual child home, empty config and local refusal, plus a synthetic dotenv
+sentinel with enabled/disabled controls for inline and `run` children.
+
 ## CI
 
 Three workflows exercise tests:
