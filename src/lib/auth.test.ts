@@ -815,11 +815,43 @@ describe('checkIdentity', () => {
       auth_type: 'standard',
       source: 'default',
       status: 'ok',
+      authenticated_workspace_id: 'T2',
+      authenticated_enterprise_id: null,
       user: 'carol',
       user_id: 'U_CAROL',
     });
     expect(client.calls()).toBe(1);
     expect(client.seen).toEqual([legacy]);
+  });
+
+  it.each([
+    ['T2', 'E1', 'T2', 'E1'],
+    ['E1', 'E1', null, 'E1'],
+    ['', 'T2', null, null],
+  ] as const)('keeps observed team %p and enterprise %p separate from the profile', async (team_id, enterprise_id, team, enterprise) => {
+    const client = answering({ ...answer, team_id, enterprise_id });
+    const identity = await checkIdentity('acme', { env: {}, lookup, createClient: client.createClient });
+    expect(identity).toMatchObject({
+      workspace_id: 'T1',
+      authenticated_workspace_id: team,
+      authenticated_enterprise_id: enterprise,
+    });
+    expect(client.calls()).toBe(1);
+  });
+
+  it('never substitutes profile or enterprise metadata for a missing or malformed remote workspace', async () => {
+    for (const teamId of [undefined, null, '', '  ', 't1', ['T1', 'T2']]) {
+      const response = { ...answer, enterprise_id: 'E1' };
+      Reflect.set(response, 'team_id', teamId);
+      const client = answering(response);
+      const identity = await checkIdentity('acme', { env: {}, lookup, createClient: client.createClient });
+      expect(identity).toMatchObject({
+        workspace_id: 'T1',
+        authenticated_workspace_id: null,
+        authenticated_enterprise_id: 'E1',
+      });
+      expect(client.calls()).toBe(1);
+    }
   });
 
   it('selects the profile named by --workspace and reports the flag as the source', async () => {
@@ -1175,6 +1207,8 @@ describe('checkIdentity with an env token', () => {
       auth_type: 'standard',
       source: 'env_token',
       status: 'ok',
+      authenticated_workspace_id: 'T9',
+      authenticated_enterprise_id: null,
       user: 'deploybot',
       user_id: 'U_BOT',
       bot_id: 'B9',
@@ -1606,6 +1640,8 @@ describe.skipIf(process.platform === 'win32')('auth whoami through the CLI', () 
       auth_type: 'browser',
       source: 'default',
       status: 'ok',
+      authenticated_workspace_id: 'T1',
+      authenticated_enterprise_id: null,
       user: 'alice',
       user_id: 'U_LIVE',
     });

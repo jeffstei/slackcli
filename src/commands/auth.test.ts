@@ -123,7 +123,10 @@ describe('auth whoami', () => {
     auth_type: 'browser',
     source: 'default',
   } as const;
-  const verified: IdentityResult = { ...profile, status: 'ok', user: 'alice', user_id: 'U1' };
+  const verified: IdentityResult = {
+    ...profile, status: 'ok', user: 'alice', user_id: 'U1',
+    authenticated_workspace_id: 'T2', authenticated_enterprise_id: 'E1',
+  };
   const refused: IdentityResult = {
     ...profile,
     status: 'auth_failed',

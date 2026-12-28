@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `--blocks` and `--no-unfurl` are refused with the flag on a browser profile
 - **`--no-unfurl` on `messages send-draft` and `messages schedule` (jeffstei fork)**: the same `unfurl_links=false` / `unfurl_media=false` that upstream's `messages send --no-unfurl` sends, so the posted or scheduled message shows no preview cards. `--dry-run` shows both fields
 
+### Fixed
+- **`auth whoami --json` reports the workspace Slack authenticated, separately from the stored profile (jeffstei fork)**: `ok` results add `authenticated_workspace_id` and `authenticated_enterprise_id`, taken only from this `auth.test` response (`T…` / `E…`), or `null` when absent or malformed. `workspace_id` stays the stored profile metadata and is never used as proof of the current team; an enterprise ID never stands in for a workspace (jeffstei/slackcli#3)
+
 ## [0.21.1] - 2026-12-19
 
 ### Security

@@ -569,6 +569,16 @@ export async function getAuthenticatedClient(workspaceIdentifier?: string): Prom
 // gets the same three retries the browser path makes.
 const IDENTITY_CHECK_SDK_RETRIES = 3;
 
+function authenticatedIdentity({ team_id, enterprise_id, user, user_id, bot_id }: SlackAuthTestResponse) {
+  return {
+    authenticated_workspace_id: typeof team_id === 'string' && /^T[A-Z0-9]+$/.test(team_id) ? team_id : null,
+    authenticated_enterprise_id: typeof enterprise_id === 'string' && /^E[A-Z0-9]+$/.test(enterprise_id) ? enterprise_id : null,
+    user,
+    user_id,
+    ...(bot_id ? { bot_id } : {}),
+  };
+}
+
 /** Seams for `checkIdentity()`; the defaults are what the CLI runs with. */
 export interface IdentityCheckDeps {
   /**
@@ -628,9 +638,7 @@ export async function checkIdentity(
     return {
       ...stored,
       status: 'ok',
-      user: authTest.user,
-      user_id: authTest.user_id,
-      ...(authTest.bot_id ? { bot_id: authTest.bot_id } : {}),
+      ...authenticatedIdentity(authTest),
     };
   } catch (error: unknown) {
     if (error instanceof SlackAuthError) {
@@ -680,9 +688,7 @@ async function checkEnvTokenIdentity(
     auth_type: config.auth_type,
     source: 'env_token',
     status: 'ok',
-    user: authTest.user,
-    user_id: authTest.user_id,
-    ...(authTest.bot_id ? { bot_id: authTest.bot_id } : {}),
+    ...authenticatedIdentity(authTest),
   };
 }
 

@@ -123,8 +123,9 @@ const HELP = {
     ],
     json:
       '{ status, profile, workspace_id, workspace_name, auth_type, source, ... }. status is ok (adds user, ' +
-      'user_id, bot_id?), auth_failed (adds error: { code, meaning, fix }) or unreachable (adds error: { message, http_status? }).',
+      'user_id, bot_id?, authenticated_workspace_id, authenticated_enterprise_id), auth_failed (adds error: { code, meaning, fix }) or unreachable (adds error: { message, http_status? }).',
     notes: [
+      'Authenticated IDs come only from this auth.test response, or are null. A stored workspace_id is not proof of the current team.',
       'source says where the selection came from: flag (--workspace), env (SLACKCLI_WORKSPACE), ' +
         'env_token (SLACKCLI_TOKEN or SLACK_BOT_TOKEN, nothing stored; profile is the variable name) or default.',
       'Exits 1 when Slack refuses the credentials or cannot be reached; the output is still printed. ' +

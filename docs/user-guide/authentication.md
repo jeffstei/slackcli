@@ -315,6 +315,8 @@ With `--json`, stdout carries one object in all three outcomes:
 |---|---|---|
 | `profile` | always | The profile key the workspace is stored under; for `env_token`, the variable's name (`SLACKCLI_TOKEN` or `SLACK_BOT_TOKEN`) |
 | `workspace_id`, `workspace_name` | always | As stored at login; for `env_token`, from `auth.test` |
+| `authenticated_workspace_id` | `ok` | Current `auth.test.team_id` (`T…`), or `null` if absent or invalid. Never inferred from the profile or enterprise. |
+| `authenticated_enterprise_id` | `ok` | Current `auth.test.enterprise_id` (`E…`), or `null` if absent or invalid. This does not identify a workspace. |
 | `auth_type` | always | `browser` or `standard` (always `standard` for `env_token`) |
 | `source` | always | `flag` (`--workspace`), `env` (`SLACKCLI_WORKSPACE`), `env_token` (a token variable, nothing stored), or `default` |
 | `status` | always | `ok`, `auth_failed`, or `unreachable` |

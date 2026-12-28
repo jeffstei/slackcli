@@ -217,6 +217,7 @@ export interface SlackAuthTestResponse {
   team: string;
   user: string;
   team_id: string;
+  enterprise_id?: string;
   user_id: string;
   bot_id?: string;
   is_enterprise_install?: boolean;
@@ -247,6 +248,8 @@ export type IdentityResult =
   | (IdentityProfile & {
       status: 'ok';
       /** As Slack reports them now, not as stored at login. */
+      authenticated_workspace_id: string | null;
+      authenticated_enterprise_id: string | null;
       user: string;
       user_id: string;
       /** Bot tokens only. */
