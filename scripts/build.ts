@@ -5,6 +5,7 @@
  * Example: bun run scripts/build.ts --target=bun-linux-x64 --outfile=dist/slackcli-linux
  */
 import { join } from 'node:path';
+import { copyFile } from 'node:fs/promises';
 
 /**
  * Oldest Bun that can build slackcli: the first release where `--bytecode`
@@ -88,12 +89,16 @@ async function build(): Promise<never> {
   const { version } = await import('../package.json');
   const cwd = join(import.meta.dir, '..');
 
-  const result = Bun.spawnSync(buildCommand(process.argv.slice(2), version), {
+  const command = buildCommand(process.argv.slice(2), version);
+  const outfile = command.at(-1)!.slice('--outfile='.length);
+  const result = Bun.spawnSync(command, {
     stdout: 'inherit',
     stderr: 'inherit',
     cwd,
   });
 
+  // Ship the third-party license notices next to the binary.
+  if (result.exitCode === 0) await copyFile(join(cwd, 'THIRD_PARTY_NOTICES.txt'), join(cwd, `${outfile}.licenses.txt`));
   process.exit(result.exitCode ?? 1);
 }
 

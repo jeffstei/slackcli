@@ -44,6 +44,7 @@ import { resolvePostThread } from '../lib/thread-parent.ts';
 import {
   broadcastImageSections, postBroadcastImageMessage, uploadBroadcastImages, waitForBroadcastImages,
 } from '../lib/broadcast-images.ts';
+import { validateClientMessageId } from '../lib/events.ts';
 
 // Help text shared by several commands below.
 const THREAD_TS_NOTE =
@@ -117,6 +118,7 @@ const HELP = {
       '{ channel_id, ts, thread_ts, file_ids, permalink? } with --broadcast --file. ' +
       'permalink is omitted when its lookup fails. channel_id is always the resolved ID.',
     notes: [
+      '--client-message-id takes a UUID for text-post echo correlation; it is not an exactly-once delivery guarantee.',
       RECIPIENT_NOTE,
       CHANNEL_NAME_NOTE,
       USER_NAME_NOTE,
@@ -638,13 +640,17 @@ interface SendPayloadInput {
   imageSections?: Array<Record<string, unknown>>;
   broadcast?: boolean;
   noUnfurl: boolean;
+  clientMessageId?: string;
 }
 
 // The dry-run payload of `messages send`: the files to upload, or the text post.
 async function buildSendDryRunPayload(input: SendPayloadInput): Promise<Record<string, unknown>> {
-  const { filePaths, message, blocks, imageSections, broadcast, noUnfurl } = input;
+  const { filePaths, message, blocks, imageSections, broadcast, noUnfurl, clientMessageId } = input;
   if (!filePaths) {
-    return { text: message, blocks, reply_broadcast: broadcast || undefined, ...(noUnfurl ? NO_UNFURL : {}) };
+    return {
+      text: message, blocks, reply_broadcast: broadcast || undefined, ...(noUnfurl ? NO_UNFURL : {}),
+      ...(clientMessageId ? { client_msg_id: clientMessageId } : {}),
+    };
   }
 
   const files = await Promise.all(filePaths.map((p: string) => checkUploadFile(p)));
@@ -798,6 +804,7 @@ export function createMessagesCommand(): Command {
     // structured `invalid_input` object (not Commander's plain-text conflict).
     .option('--users <list>', 'User IDs, @handles or emails (comma- or space-separated) for a multi-person DM (group DM / MPIM)')
     .option('--message <text>', 'Message text content')
+    .option('--client-message-id <uuid>', 'Client UUID for text-post echo correlation (not with --file)')
     .addOption(
       new Option('--message-file <path>', 'Read the message text from a UTF-8 file, or stdin with -')
         .conflicts('message')
@@ -830,6 +837,8 @@ export function createMessagesCommand(): Command {
 
       try {
         requireBroadcastThread(options.broadcast, options.threadTs || options.permalink);
+        const clientMessageId = validateClientMessageId(options.clientMessageId);
+        if (clientMessageId && options.file) throw new InvalidInputError('--client-message-id cannot be used with --file.');
         const message = await resolveMessageText(options);
         const blocks = options.blocks ? await parseBlocksInput(options.blocks) : undefined;
         // Validate before resolving the target, which may open a group DM.
@@ -847,6 +856,7 @@ export function createMessagesCommand(): Command {
             imageSections,
             broadcast: options.broadcast,
             noUnfurl: options.unfurl === false,
+            clientMessageId,
           };
           await emitSendDryRun(send, input, options.json, spinner);
           return;
@@ -866,6 +876,7 @@ export function createMessagesCommand(): Command {
           blocks,
           ...(options.broadcast ? { reply_broadcast: true } : {}),
           ...(options.unfurl === false ? NO_UNFURL : {}),
+          ...(clientMessageId ? { client_msg_id: clientMessageId } : {}),
         };
         if (filePaths && imageSections) {
           unsharedFileIds = await uploadBroadcastImages(client, filePaths);

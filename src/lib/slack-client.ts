@@ -704,6 +704,7 @@ export class SlackClient {
     reply_broadcast?: boolean;
     unfurl_links?: boolean;
     unfurl_media?: boolean;
+    client_msg_id?: string;
   } = {}): Promise<any> {
     const params: Record<string, any> = { channel, text };
     if (options.thread_ts) params.thread_ts = options.thread_ts;
@@ -712,6 +713,7 @@ export class SlackClient {
     // Send these only when set: a truthiness guard would drop an explicit false.
     if (options.unfurl_links !== undefined) params.unfurl_links = options.unfurl_links;
     if (options.unfurl_media !== undefined) params.unfurl_media = options.unfurl_media;
+    if (options.client_msg_id) params.client_msg_id = options.client_msg_id;
 
     return this.request('chat.postMessage', params);
   }
