@@ -34,6 +34,15 @@ directory it runs in, which Bun does by default for standalone executables. A
 project's `.env` would otherwise set `SLACK_BOT_TOKEN` or `SLACKCLI_WORKSPACE`
 and switch slackcli's identity on `cd` (#577).
 
+Local builds include a `.licenses.txt` sidecar;
+distribute it alongside the binary. Release archives also include
+`THIRD_PARTY_NOTICES.txt`.
+
+This fork's updater targets `jeffstei/slackcli`. Build the fork locally until a
+fork release is available; an upstream binary does not contain this transport.
+Inherited Homebrew and Discord publishing jobs run only in the upstream
+repository and must not be used to publish this fork.
+
 ### Why bytecode
 
 `--bytecode` ships precompiled JavaScriptCore bytecode, so the binary skips
